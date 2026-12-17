@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import pytest
+
+from btf_import.core import locate
+from btf_import.core.btf import parse
+from btf_import.core.errors import AnalysisCancelled, LimitError, ParseError
+
+from btfgen import (SIGNED, BtfBuilder, distilled_corpus, elf_file, gzip_bytes, kernel_corpus, memory_image,
+                    split_corpus, tar_bytes, xz_bytes)
+
+KERNEL = kernel_corpus()
+MODULE = split_corpus(KERNEL)
+
+
+def small_blob() -> bytes:
+    b = BtfBuilder()
+    b.int_("int", 4, SIGNED)
+    b.ptr(1)
+    return b.build()
+
+
+def carve(image: bytes, base: int = 0x10000, *, window: int = 4096, **caps):
+    """Feed ``image`` to a Carver in overlapping windows, as the view adapter does."""
+    def read_at(address, length):
+        offset = address - base
+        return image[max(0, offset):max(0, offset) + length] if offset >= 0 else b""
+    carver = locate.Carver(read_at, **caps)
+    end = base + len(image)
+    pos = base
+    while pos < end and not carver.limited:
+        length = min(window, end - pos)
+        carver.feed(image[pos - base:pos - base + length], pos, end)
+        if pos + length >= end:
+            break
+        pos += length - locate.OVERLAP
+    return carver
+
+
+def test_scan_window_finds_both_byte_orders():
+    data = b"xx\x9f\xeb\x01\x00yy\xeb\x9f\x01\x00" + b"\x9f\xeb\x01"
+    assert locate.scan_window(data, 0x100) == (0x102, 0x108)
+    assert locate.scan_window(b"", 0) == () and locate.OVERLAP == 3 and locate.WINDOW == 4 << 20
+
+
+def test_carving_a_memory_image_with_several_blobs():
+    image = memory_image([(0x1000, small_blob()), (0x3000, KERNEL.data), (0x6000, MODULE.data)], 0x8000)
+    carver = carve(image)
+    found = {c.address: c for c in carver.candidates}
+    assert set(found) == {0x11000, 0x13000, 0x16000}
+    assert found[0x16000].split and not found[0x13000].split and found[0x13000].types == KERNEL.builder.next_id - 1
+    best = locate.choose(carver.candidates)
+    assert best.address == 0x13000 and best.size == len(KERNEL.data) and "BTF at 0x13000" in best.label
+    assert carver.parses == 3 and carver.warnings == []
+
+
+def test_a_blob_across_a_window_boundary():
+    image = bytes(4090) + KERNEL.data + bytes(100)  # the header straddles the first window's end
+    carver = carve(image)
+    assert [c.address for c in carver.candidates] == [0x10000 + 4090]
+    image = bytes(4094) + KERNEL.data  # only the first two magic bytes are in the first window
+    assert [c.address for c in carve(image).candidates] == [0x10000 + 4094]
+
+
+def test_blobs_running_past_their_region_and_fake_headers_are_rejected():
+    truncated = bytes(64) + KERNEL.data[:-10]
+    assert carve(truncated).candidates == []
+    fake = b"\x9f\xeb\x01\x00" + bytes(60) + b"\xeb\x9f\x01\x00\xff\xff\xff\xff" + bytes(64)
+    carver = carve(fake)
+    assert carver.candidates == [] and carver.parses == 0 and carver.probes == 2
+    corrupt = bytearray(KERNEL.data)
+    corrupt[36:40] = b"\xff\xff\xff\xff"  # the first record's info word (after the 32-byte header): kind 127
+    carver = carve(bytes(16) + bytes(corrupt))
+    assert carver.candidates == [] and carver.parses == 1
+
+
+def test_the_candidate_and_probe_caps():
+    image = memory_image([(n * 0x200, small_blob()) for n in range(6)], 0x1000, fake_headers=0)
+    carver = carve(image, max_candidates=3)
+    assert len(carver.candidates) == 3 and carver.limited and "more than 3 BTF header candidates" in carver.warnings[0]
+    flood = b"\x9f\xeb\x01\x00" * 64
+    carver = carve(flood, max_probes=10)
+    assert carver.limited and "more than 10 BTF magic values" in carver.warnings[0]
+
+
+def test_hits_inside_a_found_blob_are_not_parsed_again():
+    nested = bytearray(KERNEL.data)
+    carver = carve(bytes(nested) + bytes(8))
+    assert len(carver.candidates) == 1 and carver.parses == 1
+
+
+def test_validate_and_choose_edges():
+    blob = small_blob()
+    read = lambda address, length: (bytes(8) + blob)[address:address + length]  # noqa: E731
+    assert locate.validate(read, 8, 8 + len(blob)).size == len(blob)
+    assert locate.validate(read, 8, 8 + 10) is None and locate.validate(read, 0, 8 + len(blob)) is None
+    assert locate.validate(lambda a, n: b"", 0, 100) is None
+    short = lambda address, length: (bytes(8) + blob)[address:address + min(length, 40)]  # noqa: E731
+    assert locate.validate(short, 8, 8 + len(blob)) is None
+    with pytest.raises(AnalysisCancelled):
+        big = BtfBuilder()
+        for _ in range(5000):
+            big.int_("int", 4, SIGNED)
+        data = big.build()
+        locate.validate(lambda a, n: data[a:a + n], 0, len(data), lambda: True)
+    split = locate.Candidate(0, 999, True, 5)
+    assert locate.choose([split]) is None and locate.choose([]) is None
+
+
+def test_from_elf_with_and_without_a_distilled_base():
+    plain = elf_file([(".BTF", KERNEL.data)])
+    found = locate.from_elf(lambda o, n: plain[o:o + n], len(plain))
+    assert found.main == KERNEL.data and found.base is None and found.origin == "ELF section .BTF"
+    module = elf_file([(".BTF", MODULE.data), (".BTF.base", KERNEL.data)])
+    found = locate.from_elf(lambda o, n: module[o:o + n], len(module), origin="kvm.ko")
+    assert found.base == KERNEL.data and "with its distilled base .BTF.base" in found.origin
+    none = elf_file([(".text", b"\x90")])
+    with pytest.raises(ParseError, match="no .BTF section"):
+        locate.from_elf(lambda o, n: none[o:o + n], len(none))
+
+
+def test_from_bytes_for_every_container():
+    assert locate.from_bytes(KERNEL.data).origin == "raw BTF data"
+    assert locate.from_bytes(elf_file([(".BTF", KERNEL.data)])).main == KERNEL.data
+    for wrapped in (xz_bytes(KERNEL.data), gzip_bytes(KERNEL.data), tar_bytes([("a.btf", KERNEL.data)]),
+                    xz_bytes(tar_bytes([("5.15.0.btf", KERNEL.data)]))):
+        assert locate.from_bytes(wrapped).main == KERNEL.data
+    elf_member = locate.from_bytes(tar_bytes([("vmlinux", elf_file([(".BTF", KERNEL.data)]))]))
+    assert elf_member.main == KERNEL.data and elf_member.origin == "tar member vmlinux: section .BTF"
+    with pytest.raises(ParseError, match="not BTF, ELF"):
+        locate.from_bytes(b"nothing here")
+
+
+def test_from_bytes_prefers_btf_names_then_whole_blobs_then_size():
+    archive = tar_bytes([("kvm.btf", MODULE.data), ("tiny.btf", small_blob()), ("vmlinux.btf", KERNEL.data),
+                         ("other", KERNEL.data + bytes(4))])
+    found = locate.from_bytes(archive)
+    assert found.main == KERNEL.data and found.origin == "tar member vmlinux.btf"
+    assert [c.label for c in found.candidates] == ["tiny.btf", "kvm.btf", "other"]
+    assert [c.split for c in found.candidates] == [False, True, False]
+
+
+def test_from_bytes_reports_unusable_archives():
+    broken = tar_bytes([("vmlinux", elf_file([(".text", b"\x90")]))])
+    with pytest.raises(ParseError, match="no usable BTF in the archive: vmlinux: the ELF file has no .BTF section"):
+        locate.from_bytes(broken)
+    junk = tar_bytes([("x.btf", b"\x9f\xeb\x01\x00" + bytes(4))])
+    with pytest.raises(ParseError, match="no usable BTF"):
+        locate.from_bytes(junk)
+
+
+def test_needs_base_and_load():
+    assert locate.needs_base(locate.BtfInput(MODULE.data, None, "m"))
+    assert not locate.needs_base(locate.BtfInput(MODULE.data, KERNEL.data, "m"))
+    assert not locate.needs_base(locate.BtfInput(KERNEL.data, None, "k"))
+    assert locate.load(locate.BtfInput(KERNEL.data, None, "k")).count == KERNEL.builder.next_id - 1
+    split = locate.load(locate.BtfInput(MODULE.data, None, "m"), KERNEL.data)
+    assert split.split and split.base.count == KERNEL.builder.next_id - 1
+    own = locate.load(locate.BtfInput(MODULE.data, KERNEL.data, "m"), b"ignored: the input's own base wins")
+    assert own.split
+    assert not locate.load(locate.BtfInput(KERNEL.data, None, "k"), small_blob()).split  # a base is only for split
+    with pytest.raises(ParseError, match="needs the BTF of its kernel as a base"):
+        locate.load(locate.BtfInput(MODULE.data, None, "m"))
+    with pytest.raises(ParseError, match="itself split BTF"):
+        locate.load(locate.BtfInput(MODULE.data, None, "m"), MODULE.data)
+    with pytest.raises(ParseError, match="base does not match"):
+        locate.load(locate.BtfInput(MODULE.data, None, "m"), small_blob())
+    assert parse(KERNEL.data).count == split.base.count
+
+
+def test_feeding_the_same_window_twice_and_magic_inside_a_blob():
+    b = BtfBuilder()
+    b.int_("int", 4, SIGNED)
+    b.strings += bytes([0x9F, 0xEB, 0x01, 0x00, 0x00])  # an unused string that looks like a header
+    blob = b.build()
+    image = bytes(32) + blob + bytes(32)
+    carver = carve(image)
+    assert len(carver.candidates) == 1 and carver.probes == 1
+    carver.feed(image, 0x10000, 0x10000 + len(image))
+    assert len(carver.candidates) == 1 and carver.probes == 1
+    carver.limited = True
+    carver.feed(image, 0x10000, 0x10000 + len(image))
+    assert carver.probes == 1
+
+
+def test_validation_walks_a_candidate_once_and_never_parses_it(monkeypatch):
+    blob = KERNEL.data
+
+    def no_parsing(*args, **kwargs):
+        raise AssertionError("validate must not parse")
+
+    monkeypatch.setattr(locate.btf_reader, "parse", no_parsing)
+    found = locate.validate(lambda address, length: blob[address:address + length], 0, len(blob))
+    assert found.types == KERNEL.builder.next_id - 1 and not found.split
+
+
+def test_elf_members_of_an_archive_share_its_budget():
+    elf_kernel = elf_file([(".BTF", KERNEL.data)])
+    archive_data = tar_bytes([("a", elf_kernel), ("b", elf_kernel)])
+    with pytest.raises(LimitError):
+        locate.from_bytes(archive_data, 2 * len(elf_kernel) + len(KERNEL.data) + len(KERNEL.data) // 2)
+    assert locate.from_bytes(archive_data, 2 * len(elf_kernel) + 2 * len(KERNEL.data)).main == KERNEL.data
+    with pytest.raises(AnalysisCancelled):
+        locate.from_bytes(archive_data, 1 << 20, lambda: True)
+    assert locate.needs_base(locate.BtfInput(MODULE.data, None, "m"), lambda: False)
+
+
+def test_a_distilled_base_and_a_base_file():
+    base, module = distilled_corpus(KERNEL)
+    inp = locate.BtfInput(module.data, base.data, "kvm.ko section .BTF with its distilled base .BTF.base")
+    alone = locate.load(inp)
+    assert alone.base.distilled and alone.base.count == base.builder.next_id - 1
+    notes = []
+    relocated = locate.load(inp, KERNEL.data, notes=notes)
+    assert not relocated.base.distilled and relocated.base.count == KERNEL.builder.next_id - 1
+    assert relocated.first_id == KERNEL.builder.next_id and "relocated onto the base file" in notes[0]
+    notes = []
+    kept = locate.load(inp, small_blob(), notes=notes)
+    assert kept.base.distilled and "could not be used" in notes[0] and "not in it" in notes[0]
+    notes = []
+    assert locate.load(inp, MODULE.data, notes=notes).base.distilled and "itself split" in notes[0]
+    looks = locate.load(locate.BtfInput(module.data, None, "m"), base.data)
+    assert looks.base.distilled  # a base file that is a distilled base is recognised by its empty structs
+    full = locate.load(locate.BtfInput(MODULE.data, None, "m"), KERNEL.data)
+    assert not full.base.distilled
