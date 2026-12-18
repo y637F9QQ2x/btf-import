@@ -202,6 +202,10 @@ class _Task(bn.BackgroundTaskThread):
     def _cancelled(self) -> bool:
         return bool(self.cancelled)
 
+    def _stop_if_cancelled(self, where: str) -> None:
+        if self._cancelled():
+            raise AnalysisCancelled(f"cancelled while {where}")
+
     def run(self) -> None:
         try:
             self._run()
@@ -288,11 +292,14 @@ class ImportTask(_Task):
         plan = build_plan(btf, ptr_size_hint=adapter.view_pointer_size(self.bv), split_only=split,
                           should_cancel=self._cancelled, extern_names=adapter.extern_names(self.bv) if split else None,
                           arch_hint=adapter.view_arch_name(self.bv))
+        self._stop_if_cancelled("planning the import")
         if self.apply:
             counts = adapter.apply_plan(self.bv, plan, self.options.apply_options(), source=inp.origin,
                                         cancelled=self._cancelled, progress=self._progress)
         else:
-            counts = adapter.preview_counts(self.bv, plan)
+            self._progress("Looking up functions and variables")
+            counts = adapter.preview_counts(self.bv, plan, cancelled=self._cancelled, progress=self._progress)
+            self._stop_if_cancelled("preparing the report")  # a report the user cancelled is not shown
         counts.notes[:0] = notes
         for note in counts.notes[:MAX_LOGGED_NOTES]:
             adapter.log("info", plain(note, MAX_MESSAGE))

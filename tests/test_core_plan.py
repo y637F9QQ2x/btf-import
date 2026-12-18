@@ -486,3 +486,122 @@ def test_an_enum_and_an_enum64_with_the_same_values_are_one_type():
     b.enum64("mode", 8, [("A", 1), ("B", 3)])
     names = [n for n, _d in build(b).types]
     assert names == ["mode", "mode__btf3"]
+
+
+# --------------------------------------------------------------------------- 1.0.0 audit follow-ups
+
+
+def _shell_base():
+    d = BtfBuilder()
+    ids = {"u8": d.int_("unsigned char", 1), "u32": d.int_("unsigned int", 4), "long": d.int_("long int", 8, SIGNED),
+           "in6_addr": d.struct("in6_addr", 16, [])}
+    return d, ids
+
+
+def test_a_shell_alignment_is_an_upper_bound_that_placement_lowers():
+    d, ids = _shell_base()
+    m = BtfBuilder(base=d)
+    m.struct("sk_entry", 20, [("family", ids["u32"], 0), ("addr", ids["in6_addr"], 32)])
+    m.struct("packed_one", 21, [("tag", ids["u8"], 0), ("v", ids["u32"], 8), ("addr", ids["in6_addr"], 40)])
+    m.struct("shell_at_one", 17, [("tag", ids["u8"], 0), ("addr", ids["in6_addr"], 8)])
+    wrap = m.struct("wrap", 16, [("a", ids["in6_addr"], 0)])
+    m.struct("holds_wrap", 20, [("k", ids["u32"], 0), ("w", wrap, 32)])
+    m.struct("two_shells", 32, [("a", ids["in6_addr"], 0), ("b", ids["in6_addr"], 128)])
+    base = dataclasses.replace(parse(d.build()), distilled=True)
+    d_ = defs(P.build_plan(parse(m.build(), base=base), split_only=True))
+    layout = {name: (d_[name].align, d_[name].packed) for name in d_}
+    assert layout["sk_entry"] == (4, False)  # the u32 at 4 and the size 20 bound in6_addr's alignment to 4
+    assert layout["packed_one"] == (1, True)  # a u32 at offset 1 is packed whatever the shell says
+    assert layout["shell_at_one"] == (1, False)  # a shell alone never makes a struct packed
+    assert layout["wrap"] == (8, False) and layout["holds_wrap"] == (4, False)  # a guess stays a guess one level up
+    assert layout["two_shells"] == (8, False)
+
+
+def test_a_shell_reference_carries_the_alignment_its_placement_allows():
+    d, ids = _shell_base()
+    m = BtfBuilder(base=d)
+    in6 = ids["in6_addr"]
+    m.struct("sk_entry", 20, [("family", ids["u32"], 0), ("addr", in6, 32)])
+    m.struct("wrap", 16, [("a", in6, 0)])
+    m.struct("arrays", 52, [("k", ids["u32"], 0), ("pair", m.array(in6, 2), 32), ("c", m.const(in6), 8 * 36)])
+    m.struct("odd", 17, [("tag", ids["u8"], 0), ("addr", in6, 8)])
+    m.struct("by_pointer", 12, [("k", ids["u32"], 0), ("p", m.ptr(in6), 32)])
+    m.struct("uses_u32", 8, [("k", ids["u32"], 0), ("v", ids["u32"], 32)])
+    base = dataclasses.replace(parse(d.build()), distilled=True)
+    result = P.build_plan(parse(m.build(), base=base), split_only=True)
+    members = {name: [mm.type for mm in definition.members] for name, definition in defs(result).items()}
+    shell = P.Named("struct", "in6_addr", 16, 8)  # the guess: its size's natural alignment, at most a pointer's
+    assert members["sk_entry"][1] == P.Named("struct", "in6_addr", 16, 4)
+    assert members["wrap"] == [shell]  # nothing lowers it at offset 0 of a 16-byte struct
+    assert members["arrays"][1:] == [P.Array(P.Named("struct", "in6_addr", 16, 4), 2),
+                                     P.Qual(P.Named("struct", "in6_addr", 16, 4), True, False)]
+    assert members["odd"][1] == P.Named("struct", "in6_addr", 16, 1)
+    assert members["by_pointer"][1] == P.Ptr(shell)  # a pointer does not hold it by value
+    assert members["uses_u32"] == [P.Int(4, False)] * 2
+    plain = BtfBuilder()
+    plain_int = plain.int_("unsigned int", 4)
+    plain.struct("p", 8, [("a", plain_int, 32)])
+    planner = P._Planner(parse(plain.build()), 8, None)
+    planner.name_types()
+    leaf = P.Int(4, False)
+    assert planner.placed(leaf, 4, 8) is leaf and planner.shell_refs == frozenset()
+
+
+def test_an_unsigned_plain_char_keeps_its_sign():
+    b = BtfBuilder()
+    unsigned_char = b.int_("char", 1)  # pahole for arm64, and everywhere since Linux 6.2 (-funsigned-char)
+    flagged = b.int_("char", 1, CHAR)
+    signed = b.int_("char", 1, SIGNED | CHAR)
+    b.struct("comm", 3, [("u", unsigned_char, 0), ("f", flagged, 8), ("s", signed, 16)])
+    members = [m.type for m in defs(build(b))["comm"].members]
+    assert members == [P.Char(False), P.Char(False), P.Char(True)] and P.Char() == P.Char(True)
+    assert P.describe(P.Char(False)) == "unsigned char" and P.describe(P.Ptr(P.Char())) == "char*"
+    planner = P._Planner(parse(b.build()), 8, None)
+    assert planner.canon(P.Char(False)) != planner.canon(P.Char(True))
+
+
+def test_only_real_typedef_loops_are_voided():
+    b = BtfBuilder()
+    i = base_types(b)
+    first = b.next_id
+    b.typedef("c1", first + 1)
+    b.typedef("c2", first + 2)
+    b.typedef("c3", first)  # c1 -> c2 -> c3 -> c1
+    into = b.typedef("into", first)  # leads into the loop without being part of it
+    b.typedef("self_t", b.next_id)  # names itself
+    b.typedef("fine", i["int"])
+    result = build(b)
+    d = defs(result)
+    assert all(d[name].target == P.Void() for name in ("c1", "c2", "c3", "self_t"))
+    assert d["into"].target == P.Named("typedef", "c1", 0, 1) and d["fine"].target == P.Int(4, True)
+    looped = sorted(w.split()[1] for w in result.warnings if "refers to itself" in w)
+    assert looped == ["c1", "c2", "c3", "self_t"] and into
+
+
+def test_a_long_typedef_chain_is_walked_once_and_not_called_a_loop():
+    count = 200000
+    defs_ = [(f"t{n}", P.TypedefDef(f"t{n}", P.Named("typedef", f"t{n + 1}", 4, 4))) for n in range(count - 1)]
+    defs_.append((f"t{count - 1}", P.TypedefDef(f"t{count - 1}", P.Int(4, True))))
+    polls = []
+    planner = P._Planner(parse(BtfBuilder().build()), 8, lambda: polls.append(1) or False)
+    result = P._break_typedef_loops(defs_, planner.warn, planner.tick)
+    assert len(polls) >= (count - 1) // P.POLL_EVERY and planner.work == count - 1
+    voided = [name for name, d in result if d.target == P.Void()]
+    assert len(voided) == count - 1 - P.MAX_DEPTH and voided[-1] == f"t{count - 2 - P.MAX_DEPTH}"
+    assert not any("refers to itself" in w for w in planner.warn.items)
+    assert "the chain of typedefs is longer than 64" in planner.warn.items[0]
+    with pytest.raises(AnalysisCancelled):
+        P._break_typedef_loops(defs_, P._Warnings(), P._Planner(parse(BtfBuilder().build()), 8, lambda: True).tick)
+
+
+def test_a_typedef_chain_past_the_depth_cap_through_the_planner():
+    b = BtfBuilder()
+    i = base_types(b)
+    first = b.next_id
+    for n in range(100):
+        b.typedef(f"t{n}", first + n + 1 if n < 99 else i["int"])
+    result = build(b)
+    d = defs(result)
+    assert [d[f"t{n}"].target == P.Void() for n in range(100)] == [n < 99 - P.MAX_DEPTH for n in range(100)]
+    assert not any("refers to itself" in w for w in result.warnings)
+    assert sum("chain of typedefs is longer" in w for w in result.warnings) == 99 - P.MAX_DEPTH

@@ -55,7 +55,9 @@ class Bool:
 
 @dataclass(frozen=True, slots=True)
 class Char:
-    pass
+    """C's plain ``char``; ``signed`` is the BTF INT encoding's (unsigned on arm64 and since Linux 6.2)."""
+
+    signed: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,7 +268,7 @@ def _describe(ir: IR, depth: int, budget: List[int]) -> str:
     if isinstance(ir, Bool):
         return "bool"
     if isinstance(ir, Char):
-        return "char"
+        return "char" if ir.signed else "unsigned char"
     if isinstance(ir, Float):
         return {4: "float", 8: "double"}.get(ir.size, f"float{8 * ir.size}")
     if isinstance(ir, Ptr):
@@ -365,8 +367,13 @@ class _Planner:
         self.shells: FrozenSet[int] = _shells(btf)
         self.size_memo: Dict[int, int] = {}
         self.sizing: Set[int] = set()
-        self.align_memo: Dict[int, Tuple[int, bool]] = {}
-        self.target_memo: Dict[int, Tuple[int, int]] = {}
+        #: struct id -> (alignment, packed, guessed: only distilled-base shells' upper bounds set the alignment).
+        self.align_memo: Dict[int, Tuple[int, bool, bool]] = {}
+        #: ``(class, name)`` of the shell structs and unions (filled once the names are known).
+        self.shell_refs: Optional[FrozenSet[Tuple[str, str]]] = None
+        #: ``(id(node), bound)`` -> (node, the node with its shell references' alignment lowered to ``bound``).
+        self.placed_memo: Dict[Tuple[int, int], Tuple[IR, IR]] = {}
+        self.target_memo: Dict[int, Tuple[int, int, bool]] = {}
         self.legacy_memo: Dict[int, Optional[Tuple[int, int]]] = {}
         #: type id -> (IR, height) of every resolved type.
         self.ir_memo: Dict[int, Tuple[IR, int]] = {}
@@ -376,7 +383,12 @@ class _Planner:
         self.canon_ids: Dict[int, Tuple[IR, int]] = {}
         self.canon_table: Dict[tuple, int] = {}
         self.sig_memo: Dict[int, Tuple[int, tuple]] = {}
-        self.key_memo: Dict[Tuple[int, int], tuple] = {}
+        #: ``(type id, depth)`` -> the number of its member key, and flat key -> number (hash-consing: a key holds
+        #: its children's numbers, never their tuples, so hashing and comparing a key costs its own length only).
+        self.key_memo: Dict[Tuple[int, int], int] = {}
+        self.key_table: Dict[tuple, int] = {}
+        #: enum type id -> the number of its enumerator list in ``key_table`` (hashed once per enum).
+        self.values_memo: Dict[int, int] = {}
         self.expanding: Set[int] = set()
         self.steps = 0
         self.budget = STEPS_PER_TYPE * len(self.everything) + STEPS_FLOOR
@@ -417,11 +429,25 @@ class _Planner:
         if type_id >= self.own_from:
             self.skipped.append((what, name, reason))
 
-    def member_key(self, type_id: int, depth: int = 0) -> tuple:
+    def intern(self, key: tuple) -> int:
+        """The number of the flat ``key`` in :attr:`key_table` (equal keys share one number)."""
+        return self.key_table.setdefault(key, len(self.key_table))
+
+    def values_key(self, t: BtfType) -> int:
+        """The number of an enum's enumerator list (hashed once per enum type)."""
+        hit = self.values_memo.get(t.id)
+        if hit is None:
+            hit = self.values_memo[t.id] = self.intern(("values", t.values))
+        return hit
+
+    def member_key(self, type_id: int, depth: int = 0) -> int:
         """What a member's type is, by BTF names (named types stop the walk), for comparing same-named types.
 
         Function prototypes and anonymous types are looked into down to
         :data:`KEY_DEPTH` levels; each ``(type id, depth)`` is computed once.
+        The result is a number from :attr:`key_table`: equal for equal keys,
+        different otherwise, and a key refers to its children by their numbers,
+        so a key's size never grows with the nesting below it.
         """
         memo_key = (type_id, depth)
         hit = self.key_memo.get(memo_key)
@@ -430,7 +456,7 @@ class _Planner:
         self.tick()
         chain: List[tuple] = []
         current = type_id
-        for _step in range(MAX_DEPTH + 1):
+        for step in range(MAX_DEPTH + 1):
             if current == 0:
                 chain.append(("void",))
                 break
@@ -447,7 +473,9 @@ class _Planner:
                 chain.append((kind, t.nelems))
                 current = t.array_elem
                 continue
-            if kind == KIND_INT:
+            if step:  # the type the chain ends at has its own key: built once, however many chains reach it
+                chain.append(("at", self.member_key(current, depth)))
+            elif kind == KIND_INT:
                 chain.append((kind, t.name, t.size, t.int_encoding, t.int_offset, t.int_bits))
             elif kind == KIND_FLOAT:
                 chain.append((kind, t.name, t.size))
@@ -456,31 +484,39 @@ class _Planner:
             elif depth >= KEY_DEPTH:
                 chain.append((kind, t.size, t.vlen))
             elif kind == KIND_FUNC_PROTO:
-                chain.append((kind, self.member_key(t.ref, depth + 1),
-                              tuple(self.member_key(p.type_id, depth + 1) for p in t.params)))
+                params = []
+                for p in t.params:
+                    self.tick()
+                    params.append(self.member_key(p.type_id, depth + 1))
+                chain.append((kind, self.member_key(t.ref, depth + 1), tuple(params)))
             elif kind in (KIND_STRUCT, KIND_UNION):
-                chain.append((kind, t.size, tuple((m.name, m.bit_offset, m.bitfield_size,
-                                                   self.member_key(m.type_id, depth + 1)) for m in t.members)))
+                members = []
+                for m in t.members:
+                    self.tick()
+                    members.append((m.name, m.bit_offset, m.bitfield_size, self.member_key(m.type_id, depth + 1)))
+                chain.append((kind, t.size, tuple(members)))
             elif kind in (KIND_ENUM, KIND_ENUM64):
-                chain.append((kind, t.size, t.values))
+                chain.append((kind, t.size, self.values_key(t)))
             else:
                 chain.append((kind,))
             break
         else:
             chain.append(("deep",))
-        result = tuple(chain)
+        result = self.intern(("key",) + tuple(chain))
         self.key_memo[memo_key] = result
         return result
 
     def signature(self, t: BtfType) -> Tuple[int, tuple]:
-        """``(hash, signature)`` of a named type, computed once per type id."""
+        """``(hash, signature)`` of a named type, computed once per type id (a flat tuple: names, offsets, numbers)."""
         hit = self.sig_memo.get(t.id)
         if hit is not None:
             return hit
         if t.kind in (KIND_STRUCT, KIND_UNION):
-            sig: tuple = (t.kind, t.size, t.kflag, t.vlen,
-                          tuple((m.name, m.bit_offset, m.bitfield_size, self.member_key(m.type_id))
-                                for m in t.members))
+            members = []
+            for m in t.members:
+                self.tick()
+                members.append((m.name, m.bit_offset, m.bitfield_size, self.member_key(m.type_id)))
+            sig: tuple = (t.kind, t.size, t.kflag, t.vlen, tuple(members))
         elif t.kind in (KIND_ENUM, KIND_ENUM64):
             sig = ("enum", t.size, t.vlen, t.values)
         else:
@@ -608,12 +644,18 @@ class _Planner:
         return _natural(size, self.scalar_cap)
 
     def shell_align(self, t: BtfType) -> int:
-        """A distilled-base struct's alignment is not recorded: assume its size's natural one, at most a pointer."""
+        """A distilled-base struct's alignment is not recorded: at most its size's natural one and a pointer's.
+
+        This is an upper bound: where the shell is held by value, the member's
+        offset and the containing struct's size can only lower it (see
+        :meth:`_layout_now`).
+        """
         return max(1, min(self.scalar_align(t.size), self.ptr))
 
-    def align_target(self, type_id: int) -> Tuple[int, int]:
-        """``(alignment, 0)`` of a scalar-like type, or ``(0, struct id)`` when a struct's layout decides.
+    def align_target(self, type_id: int) -> Tuple[int, int, bool]:
+        """``(alignment, 0, guessed)`` of a scalar-like type; ``(0, struct id, False)`` where a struct's layout decides.
 
+        ``guessed`` marks a distilled-base shell's alignment, an upper bound.
         Typedefs, modifiers and arrays are followed (a chain longer than
         :data:`~.model.MAX_DEPTH` is corrupt and counts as byte-aligned).  The
         result depends only on ``type_id``, so it is memoized.
@@ -621,7 +663,7 @@ class _Planner:
         hit = self.target_memo.get(type_id)
         if hit is not None:
             return hit
-        result = (1, 0)
+        result = (1, 0, False)
         current = type_id
         for _step in range(MAX_DEPTH + 1):
             t = self.btf.get(current)
@@ -629,13 +671,13 @@ class _Planner:
                 break
             kind = t.kind
             if kind in (KIND_INT, KIND_FLOAT, KIND_ENUM, KIND_ENUM64):
-                result = (self.scalar_align(t.size), 0)
+                result = (self.scalar_align(t.size), 0, False)
                 break
             if kind == KIND_PTR:
-                result = (self.ptr, 0)
+                result = (self.ptr, 0, False)
                 break
             if kind in (KIND_STRUCT, KIND_UNION):
-                result = (self.shell_align(t), 0) if t.id in self.shells else (0, t.id)
+                result = (self.shell_align(t), 0, True) if t.id in self.shells else (0, t.id, False)
                 break
             if kind == KIND_ARRAY:
                 current = t.array_elem
@@ -647,7 +689,7 @@ class _Planner:
         return result
 
     def align_of(self, type_id: int) -> int:
-        align, inner = self.align_target(type_id)
+        align, inner, _guessed = self.align_target(type_id)
         if not inner:
             return align
         biggest, packed = self.layout(self.btf.get(inner))
@@ -669,7 +711,7 @@ class _Planner:
         value (corrupt input) counts as byte-aligned where it recurs.
         """
         if t.id in self.align_memo:
-            return self.align_memo[t.id]
+            return self.align_memo[t.id][:2]
         stack: List[List] = [[t, 0]]
         active = {t.id}
         while stack:
@@ -678,7 +720,7 @@ class _Planner:
             pushed = False
             while index < len(top.members):
                 self.tick()
-                _align, inner = self.align_target(top.members[index].type_id)
+                _align, inner, _guessed = self.align_target(top.members[index].type_id)
                 index += 1
                 if inner and inner not in self.align_memo and inner not in active:
                     frame[1] = index
@@ -691,24 +733,82 @@ class _Planner:
             self.align_memo[top.id] = self._layout_now(top)
             stack.pop()
             active.discard(top.id)
-        return self.align_memo[t.id]
+        return self.align_memo[t.id][:2]
 
-    def _layout_now(self, t: BtfType) -> Tuple[int, bool]:
+    def _layout_now(self, t: BtfType) -> Tuple[int, bool, bool]:
+        """``(alignment, packed, guessed)``; ``guessed``: only distilled-base shells' guesses set the alignment.
+
+        A guessed alignment is an upper bound, so the evidence of where the
+        member sits lowers it: its byte offset and this struct's size are
+        multiples of its real alignment (a shell alone never makes a struct
+        packed).
+        """
         biggest = 1
+        guessed_biggest = 0
+        size_bit = t.size & -t.size
         aligned = True
         for index, member in enumerate(t.members):
             self.tick()
             bit_offset, width = self.placement(t, index)
-            align, inner = self.align_target(member.type_id)
+            align, inner, guessed = self.align_target(member.type_id)
             if inner:
                 found = self.align_memo.get(inner)
-                align = 1 if found is None or found[1] else found[0]
-            biggest = max(biggest, align)
+                if found is None or found[1]:
+                    align, guessed = 1, False
+                else:
+                    align, guessed = found[0], found[2]
+            if guessed:
+                offset = bit_offset // 8
+                if offset:
+                    align = min(align, offset & -offset)
+                if size_bit:
+                    align = min(align, size_bit)
+                guessed_biggest = max(guessed_biggest, align)
+            else:
+                biggest = max(biggest, align)
             if not width and (bit_offset % 8 or (bit_offset // 8) % align):
                 aligned = False
         if t.size % biggest:
             aligned = False
-        return biggest, not aligned
+        if guessed_biggest > biggest:
+            return guessed_biggest, not aligned, True
+        return biggest, not aligned, False
+
+    def placed(self, ir: IR, offset: int, size: int) -> IR:
+        """``ir`` as the type of a member at byte ``offset`` of a ``size``-byte struct.
+
+        A distilled-base shell's alignment is a guess (an upper bound), so a
+        reference to one held here by value (directly, as array elements or
+        under a qualifier) carries it lowered as :meth:`_layout_now` lowers
+        it: to the lowest set bit of the offset and of the size.  Each
+        ``(node, bound)`` is worked out once, and an IR without such a
+        reference comes back as it is.
+        """
+        bound = min(offset & -offset if offset else 1 << 30, size & -size if size else 1 << 30)
+        if self.shell_refs is None:
+            self.shell_refs = frozenset(self.names[i] for i in self.shells
+                                        if i in self.names and self.names[i][0] in ("struct", "union"))
+        if not self.shell_refs:
+            return ir
+        return self._lowered(ir, bound)
+
+    def _lowered(self, ir: IR, bound: int) -> IR:
+        key = (id(ir), bound)
+        hit = self.placed_memo.get(key)
+        if hit is not None and hit[0] is ir:
+            return hit[1]
+        result = ir
+        if isinstance(ir, Named):
+            if ir.align > bound and (ir.cls, ir.name) in self.shell_refs:
+                result = Named(ir.cls, ir.name, ir.size, bound)
+        elif isinstance(ir, Array):
+            elem = self._lowered(ir.elem, bound)
+            result = ir if elem is ir.elem else Array(elem, ir.count)
+        elif isinstance(ir, Qual):
+            inner = self._lowered(ir.inner, bound)
+            result = ir if inner is ir.inner else Qual(inner, ir.const, ir.volatile)
+        self.placed_memo[key] = (ir, result)
+        return result
 
     # -- IR bookkeeping
     def height(self, root: IR) -> int:
@@ -773,7 +873,7 @@ class _Planner:
                 return ("e", d.name, d.size, d.signed, d.values)
             return ("s", d.name, d.union, d.size, d.align, d.packed,
                     tuple((m.name, m.offset, m.bit_position, m.bit_width, number(m.type)) for m in d.members))
-        return ("leaf", node)  # Void, Int, Bool, Char, Float, Named, Bytes: flat values, cheap to hash
+        return ("leaf", node)  # Void, Int, Bool, Char (with its sign), Float, Named, Bytes: flat values, cheap to hash
 
     def references(self, root: IR, seen: Dict[int, IR], found: Set[str]) -> None:
         """Add the name of every Named reference inside ``root`` to ``found``; ``seen`` spans every call."""
@@ -896,7 +996,7 @@ class _Planner:
             return Bool(t.size)
         if t.size == 1 and (t.name == "char" or (t.int_encoding & INT_CHAR and
                                                  t.name not in ("signed char", "unsigned char"))):
-            return Char()
+            return Char(bool(t.int_encoding & INT_SIGNED))
         return Int(t.size, bool(t.int_encoding & INT_SIGNED))
 
     def qualified(self, t: BtfType, depth: int) -> IR:
@@ -967,6 +1067,7 @@ class _Planner:
                 if bit_offset // 8 + storage > t.size:
                     self.warn.add(f"{label}: member {member.name or index} lies outside the {t.size} bytes; dropped")
                     continue
+                ir = self.placed(ir, bit_offset // 8, t.size)
             members.append(MemberDef(sanitize(member.name), bit_offset // 8, bit_offset % 8, width, ir))
         align, packed = self.layout(t)
         return StructDef(name, t.kind == KIND_UNION, t.size, 1 if packed else align, packed, tuple(members))
@@ -1012,26 +1113,54 @@ def _definition_irs(definition: Definition) -> List[IR]:
     return []
 
 
-def _break_typedef_loops(defs: List[Tuple[str, Definition]], warn: _Warnings) -> List[Tuple[str, Definition]]:
-    """Typedefs that end up naming themselves (``typedef A B; typedef B A;``) are retargeted to void."""
+#: States of :func:`_break_typedef_loops`' walk (any other state is a distance): on the path being walked, part
+#: of a loop, and leading into a loop without being part of it.
+_WALKING = -1
+_LOOP = -2
+_INTO_LOOP = -3
+
+
+def _break_typedef_loops(defs: List[Tuple[str, Definition]], warn: _Warnings,
+                         tick: Callable[[], None] = lambda: None) -> List[Tuple[str, Definition]]:
+    """Typedefs that end up naming themselves (``typedef A B; typedef B A;``) are retargeted to void.
+
+    So is every typedef more than :data:`~.model.MAX_DEPTH` typedefs away
+    from the end of its chain (corrupt input), with its own warning; a typedef
+    that only leads into a loop keeps its target (the loop's typedefs become
+    void).  Each typedef is walked once, its state remembered, and ``tick`` is
+    called once per typedef walked.
+    """
     targets = {name: d.target.name for name, d in defs
                if isinstance(d, TypedefDef) and isinstance(d.target, Named) and d.target.cls == "typedef"}
-    looping = set()
+    state: Dict[str, int] = {}  # name -> a state above, or how many typedefs follow it in its chain
     for start in targets:
+        if start in state:
+            continue
+        path: List[str] = []
         current = start
-        for _step in range(MAX_DEPTH + 1):
-            current = targets.get(current)
-            if current is None:
-                break
-            if current == start:
-                looping.add(start)
-                break
-        else:
-            looping.add(start)
+        while current in targets and current not in state:
+            tick()
+            state[current] = _WALKING
+            path.append(current)
+            current = targets[current]
+        after = state.get(current, 0)  # 0: the chain ends at a type that is not a typedef reference
+        if after == _WALKING:  # the walk came back onto its own path: the rest of the path is a loop
+            cycle = path.index(current)
+            for name in path[cycle:]:
+                state[name] = _LOOP
+            path = path[:cycle]
+            after = _LOOP
+        for name in reversed(path):
+            after = _INTO_LOOP if after in (_LOOP, _INTO_LOOP) else after + 1
+            state[name] = after
     result = []
     for name, definition in defs:
-        if name in looping:
+        found = state.get(name, 0)
+        if found == _LOOP:
             warn.add(f"typedef {name} refers to itself; void is used")
+            definition = TypedefDef(name, Void())
+        elif found > MAX_DEPTH:
+            warn.add(f"typedef {name}: the chain of typedefs is longer than {MAX_DEPTH}; void is used")
             definition = TypedefDef(name, Void())
         result.append((name, definition))
     return result
@@ -1183,7 +1312,7 @@ def build_plan(btf: Btf, *, ptr_size_hint: Optional[int] = None, split_only: boo
         planner.renamed = [entry for entry in planner.renamed if entry[2] in keep]
     else:
         named_only = shell_names
-    chosen = _break_typedef_loops(chosen, planner.warn)
+    chosen = _break_typedef_loops(chosen, planner.warn, planner.tick)
 
     counts: Dict[str, int] = {}
     for _name, definition in chosen:

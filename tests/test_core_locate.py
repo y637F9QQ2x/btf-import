@@ -5,6 +5,7 @@ import pytest
 from btf_import.core import locate
 from btf_import.core.btf import parse
 from btf_import.core.errors import AnalysisCancelled, LimitError, ParseError
+from btf_import.core.plan import Named, build_plan
 
 from btfgen import (SIGNED, BtfBuilder, distilled_corpus, elf_file, gzip_bytes, kernel_corpus, memory_image,
                     split_corpus, tar_bytes, xz_bytes)
@@ -223,3 +224,32 @@ def test_a_distilled_base_and_a_base_file():
     assert looks.base.distilled  # a base file that is a distilled base is recognised by its empty structs
     full = locate.load(locate.BtfInput(MODULE.data, None, "m"), KERNEL.data)
     assert not full.base.distilled
+
+
+def test_a_module_whose_kernel_changed_a_struct_it_only_points_to_is_relocated():
+    """The kernel's task_struct grew since the module was built: libbpf (and this import) still relocate it."""
+    full = BtfBuilder()
+    full_int = full.int_("int", 4, SIGNED)
+    task = full.struct("task_struct", 9152, [("pid", full_int, 0)])
+    d = BtfBuilder()
+    d_int = d.int_("int", 4, SIGNED)
+    shell = d.struct("task_struct", 9088, [])
+    m = BtfBuilder(base=d)
+    m.func("mod_fn", m.func_proto(d_int, [("p", m.ptr(shell))]))
+    notes = []
+    moved = locate.load(locate.BtfInput(m.build(), d.build(), "m"), full.build(), notes=notes)
+    assert "relocated onto the base file" in notes[0] and moved.get(moved.first_id).ref == task
+
+
+def test_a_distilled_shell_held_by_value_does_not_make_a_struct_packed():
+    """struct sk_entry { u32 family; struct in6_addr addr; } (20 bytes) is 4-aligned, not packed, from .BTF.base."""
+    d = BtfBuilder()
+    u32 = d.int_("unsigned int", 4)
+    d.int_("long int", 8, SIGNED)
+    in6 = d.struct("in6_addr", 16, [])
+    m = BtfBuilder(base=d)
+    m.struct("sk_entry", 20, [("family", u32, 0), ("addr", in6, 32)])
+    btf = locate.load(locate.BtfInput(m.build(), d.build(), "m"))
+    entry = dict(build_plan(btf, split_only=True).types)["sk_entry"]
+    assert (entry.align, entry.packed) == (4, False)
+    assert entry.members[1].type == Named("struct", "in6_addr", 16, 4)  # the guess (8), lowered where it sits

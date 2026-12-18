@@ -431,3 +431,102 @@ def test_relocation_refuses_what_does_not_match():
     moved = reader.relocate(reader.parse(dangling.build(), base=reader.parse(d.build())), full)
     assert moved.get(moved.first_id).ref > moved.last_id
     assert full.get(moved.get(moved.first_id + 1).ref).name == "opaque"
+
+
+# --------------------------------------------------------------------------- libbpf's relocation rule
+
+
+def _task_struct_kernel(*sizes):
+    """A full base with ``int`` and one ``struct task_struct`` (with a member) per size in ``sizes``."""
+    full = BtfBuilder()
+    i = full.int_("int", 4, SIGNED)
+    ids = [full.struct("task_struct", size, [("pid", i, 0)]) for size in sizes]
+    return reader.parse(full.build()), ids
+
+
+def _module_using_task_struct(size, by_value):
+    """A distilled base (``int``, a ``task_struct`` shell of ``size``) and a module using it by pointer or by value."""
+    d = BtfBuilder()
+    i = d.int_("int", 4, SIGNED)
+    task = d.struct("task_struct", size, [])
+    m = BtfBuilder(base=d)
+    pointer = m.ptr(task)
+    m.func("mod_fn", m.func_proto(i, [("p", pointer)]))
+    if by_value:  # through a typedef, a const and an array, as libbpf follows them
+        m.struct("holder", 2 * size, [("t", m.array(m.const(m.typedef("task_t", task)), 2), 0)])
+    return reader.parse(m.build(), base=dataclasses.replace(reader.parse(d.build()), distilled=True)), pointer
+
+
+def test_a_struct_used_by_pointer_relocates_whatever_its_size():
+    """libbpf checks a struct's size only when the module embeds it or its name is ambiguous in the base."""
+    full, (task,) = _task_struct_kernel(9152)
+    split, pointer = _module_using_task_struct(9088, by_value=False)
+    moved = reader.relocate(split, full)
+    assert moved.get(pointer - split.first_id + moved.first_id).ref == task
+    embedded, _pointer = _module_using_task_struct(9088, by_value=True)
+    with pytest.raises(ParseError, match="not in it .the first: struct task_struct"):
+        reader.relocate(embedded, full)
+    same_size, _pointer = _module_using_task_struct(9152, by_value=True)
+    assert reader.relocate(same_size, full).base is full
+
+
+def test_an_ambiguous_struct_name_is_matched_by_size_and_refused_when_the_size_does_not_decide():
+    full, (small, large) = _task_struct_kernel(64, 9088)
+    split, pointer = _module_using_task_struct(9088, by_value=False)
+    moved = reader.relocate(split, full)
+    assert moved.get(pointer - split.first_id + moved.first_id).ref == large != small
+    twins, _ids = _task_struct_kernel(9088, 9088)
+    with pytest.raises(ParseError, match="task_struct .9088 bytes. has 2 candidates of that size"):
+        reader.relocate(split, twins)
+    unmatched, _ids = _task_struct_kernel(64, 128)
+    with pytest.raises(ParseError, match="not in it"):
+        reader.relocate(split, unmatched)
+
+
+def test_integers_match_by_encoding_and_prefer_full_width_ones():
+    full = BtfBuilder()
+    full.int_("unsigned int", 4, 0, bits=4)  # a legacy bitfield integer first
+    whole = full.int_("unsigned int", 4)
+    signed_char = full.int_("char", 1, SIGNED | CHAR)
+    d = BtfBuilder()
+    uint = d.int_("unsigned int", 4)
+    char = d.int_("char", 1, CHAR)  # an unsigned char: the base's char is signed
+    m = BtfBuilder(base=d)
+    m.ptr(uint)
+    parsed_full = reader.parse(full.build())
+    moved = reader.relocate(reader.parse(m.build(), base=reader.parse(d.build())), parsed_full)
+    assert moved.get(moved.first_id).ref == whole
+    m.ptr(char)
+    with pytest.raises(ParseError, match="not in it .the first: int char"):
+        reader.relocate(reader.parse(m.build(), base=reader.parse(d.build())), parsed_full)
+    assert signed_char
+
+
+def test_enums_match_by_name_and_size_and_prefer_the_one_with_enumerators():
+    """A distilled ENUM stands for a full-base ENUM or ENUM64 of the same name and size (libbpf's rule)."""
+    full = BtfBuilder()
+    full.enum("mode", 4, [])  # a forward declaration first
+    mode = full.enum("mode", 4, [("A", 1)])
+    full.enum("wide", 4, [("C", 1)])  # the same name with another size
+    wide = full.enum64("wide", 8, [("B", 1 << 40)])
+    d = BtfBuilder()
+    d_mode, d_wide = d.enum("mode", 4, []), d.enum("wide", 8, [])
+    m = BtfBuilder(base=d)
+    m.struct("holder", 16, [("m", d_mode, 0), ("w", d_wide, 64)])
+    moved = reader.relocate(reader.parse(m.build(), base=reader.parse(d.build())), reader.parse(full.build()))
+    assert [member.type_id for member in moved.get(moved.first_id).members] == [mode, wide]
+
+
+def test_embedded_structs_are_found_through_loops_and_dangling_references():
+    full, (task,) = _task_struct_kernel(16)
+    d = BtfBuilder()
+    shell = d.struct("task_struct", 16, [])
+    m = BtfBuilder(base=d)
+    loop = m.typedef("loop_a", m.next_id + 1)
+    m.typedef("loop_b", loop)
+    m.struct("holder", 48, [("a", loop, 0), ("b", 999, 0), ("c", m.ptr(shell), 0), ("d", shell, 128),
+                            ("e", shell, 256)])
+    split = reader.parse(m.build(), base=reader.parse(d.build()))
+    assert reader._embedded_composites(split, reader._Poller(None, "test")) == {shell}
+    assert reader.relocate(split, full).get(split.last_id - split.first_id + full.last_id + 1).members[3].type_id \
+        == task

@@ -588,6 +588,8 @@ class Type:
             builder._alignment = self.alignment
             builder._const, builder._volatile = self.const, self.volatile
             return builder
+        if self.type_class == TypeClass.EnumerationTypeClass:
+            return EnumerationBuilder(self)
         return TypeBuilder(self)
 
     def _copy(self, **changes: Any) -> "Type":
@@ -748,6 +750,29 @@ class TypeBuilder:
 
     def mutable_copy(self) -> "TypeBuilder":
         return self
+
+
+class EnumerationBuilder(TypeBuilder):
+    """``EnumerationType.mutable_copy()``: enumerators are appended one call at a time."""
+
+    def __init__(self, base: Type) -> None:
+        super().__init__(base)
+        self._enum_members = list(base.enum_members)
+
+    def append(self, name: str, value: Optional[int] = None) -> "EnumerationBuilder":
+        if not isinstance(name, str):
+            raise ValueError(f"Member type {name} not supported")
+        if value is None:
+            value = self._enum_members[-1][1] + 1 if self._enum_members else 0
+        self._enum_members.append((name, _check_u64(value, "enumeration value")))
+        return self
+
+    @property
+    def members(self) -> List[EnumerationMember]:
+        return self._base._copy(enum_members=self._enum_members).members
+
+    def immutable_copy(self) -> Type:
+        return self._base._copy(const=self._const, volatile=self._volatile, enum_members=list(self._enum_members))
 
 
 class StructureBuilder(TypeBuilder):

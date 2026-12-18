@@ -252,7 +252,8 @@ def load(inp: BtfInput, base_data: Optional[bytes] = None, should_cancel: Should
 
     The input's own ``.BTF.base`` is a distilled base (sizes, no members): the
     split blob is parsed on it and, when ``base_data`` (the kernel's full BTF)
-    is given too, relocated onto that by kind, name and size.  When that fails
+    is given too, relocated onto that with libbpf's rule (see
+    :func:`~.btf.relocate`).  When that fails
     the distilled base is kept and ``notes`` says why.  A ``base_data`` alone
     must pass :func:`~.btf.check_base`.  A split blob without any base raises
     :class:`ParseError`.  ``notes`` (when given) receives a line about a

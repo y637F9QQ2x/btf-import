@@ -36,6 +36,9 @@ MAX_LISTED = 1000
 U64 = (1 << 64) - 1
 #: Type nodes one fingerprint label reads, at most (nested types are never turned into one long string).
 LABEL_NODES = 64
+#: Members of nested structures and enumerations one fingerprint reads to count them, at most: past that, a nested
+#: one is labelled by its class and width only, so a type holding a large structure many times stays cheap to check.
+NESTED_READS = 4096
 
 Progress = Optional[Callable[[str], None]]
 Cancelled = Optional[Callable[[], bool]]
@@ -265,17 +268,45 @@ _CLASSES = {
 }
 
 
-class TypeFactory:
-    """Builds Binary Ninja types from the plan's IR, memoized by IR object identity."""
+def _elements(item: Any) -> int:
+    """Members, enumerators or parameters of a definition or prototype (the API calls building it takes)."""
+    if isinstance(item, StructDef):
+        return len(item.members)
+    if isinstance(item, EnumDef):
+        return len(item.values)
+    if isinstance(item, FuncDecl):
+        return len(item.params)
+    return 0
 
-    def __init__(self, ptr_size: int) -> None:
+
+class TypeFactory:
+    """Builds Binary Ninja types from the plan's IR, memoized by IR object identity.
+
+    Every member, enumerator, parameter and new type is an API call;
+    ``cancelled`` is polled once per :data:`POLL` of them, counted across
+    nested types and across definitions (small types nested in small types
+    add up), and raises :class:`AnalysisCancelled`.
+    """
+
+    def __init__(self, ptr_size: int, cancelled: Cancelled = None) -> None:
         self.ptr = ptr_size
+        self.cancelled = cancelled
         self._memo: Dict[int, Tuple[object, Any]] = {}
+        #: API calls counted since the last poll.
+        self._calls = 0
+
+    def _step(self, calls: int = 1) -> None:
+        """Count ``calls`` API calls about to be made; poll first once more than :data:`POLL` are counted."""
+        self._calls += calls
+        if self._calls > POLL:
+            self._calls = calls
+            _check(self.cancelled, "building types")
 
     def make(self, ir: IR):
         hit = self._memo.get(id(ir))
         if hit is not None and hit[0] is ir:
             return hit[1]
+        self._step()
         result = self._make(ir)
         self._memo[id(ir)] = (ir, result)
         return result
@@ -287,8 +318,8 @@ class TypeFactory:
             return bn.Type.int(ir.size, ir.signed)
         if isinstance(ir, Bool):
             return bn.Type.bool() if ir.size == 1 else bn.Type.int(ir.size, False)
-        if isinstance(ir, Char):
-            return bn.Type.char()
+        if isinstance(ir, Char):  # Binary Ninja's char is signed: an unsigned one keeps the name with its sign
+            return bn.Type.char() if ir.signed else bn.Type.int(1, False, "char")
         if isinstance(ir, Float):
             return bn.Type.float(ir.size)
         if isinstance(ir, Ptr):
@@ -324,13 +355,18 @@ class TypeFactory:
         return builder.immutable_copy()
 
     def params(self, params) -> list:
-        return [bn.FunctionParameter(self.make(param_type), name) for name, param_type in params]
+        built = []
+        for name, param_type in params:
+            self._step()
+            built.append(bn.FunctionParameter(self.make(param_type), name))
+        return built
 
     def struct(self, definition: StructDef):
         variant = bn.StructureVariant.UnionStructureType if definition.union else \
             bn.StructureVariant.StructStructureType
         builder = bn.StructureBuilder.create(None, type=variant, packed=definition.packed, width=definition.size)
         for member in definition.members:
+            self._step()
             builder.insert(member.offset, self.make(member.type), member.name, overwrite_existing=False,
                            bit_position=member.bit_position, bit_width=member.bit_width)
         # A member whose Binary Ninja type is wider than its BTF storage (an inline enum of an odd size, a
@@ -340,8 +376,19 @@ class TypeFactory:
         return builder.immutable_copy()
 
     def enum(self, definition: EnumDef):
-        members = [(name, value & U64) for name, value in definition.values]
-        return bn.Type.enumeration(None, members=members, width=definition.size, sign=definition.signed)
+        """One call for the first :data:`POLL` enumerators; the rest are appended to a builder, polled in between."""
+        values = definition.values
+        first = [(name, value & U64) for name, value in values[:POLL]]
+        self._step(len(first))
+        built = bn.Type.enumeration(None, members=first, width=definition.size, sign=definition.signed)
+        if len(values) <= POLL:
+            return built
+        builder = built.mutable_copy()
+        for index in range(POLL, len(values)):
+            self._step()
+            name, value = values[index]
+            builder.append(name, value & U64)
+        return builder.immutable_copy()
 
     def definition(self, definition: Definition):
         if isinstance(definition, StructDef):
@@ -357,12 +404,17 @@ class TypeFactory:
                                 variable_arguments=decl.varargs)
 
 
-def _label(type_obj: Any, budget: List[int], depth: int = 0) -> str:
+def _label(type_obj: Any, budget: List[int], depth: int = 0, count: Optional[int] = None,
+           nested: Optional[List[int]] = None) -> str:
     """A short, bounded description of a type: named types by name, structures and enumerations by class and size.
 
     Nested types are walked node by node (at most ``budget`` nodes, 8
     levels), never turned into one string, so a type that shares parts many
-    times cannot make the label large.
+    times cannot make the label large.  A structure or enumeration is also
+    labelled by its member count: the caller that read its members passes
+    ``count``; otherwise its members are read (each read builds every member
+    in Binary Ninja) only while ``nested``, the reads left to the whole
+    fingerprint, is above zero, and past that the count is left out.
     """
     if type_obj is None:
         return ""
@@ -375,56 +427,79 @@ def _label(type_obj: Any, budget: List[int], depth: int = 0) -> str:
     if cls == bn.TypeClass.NamedTypeReferenceClass:
         return f"{quals}ref:{int(getattr(type_obj, 'named_type_class', 0))}:{type_obj.name}"
     if cls == bn.TypeClass.PointerTypeClass:
-        return f"{quals}ptr{type_obj.width}:{_label(type_obj.target, budget, depth + 1)}"
+        return f"{quals}ptr{type_obj.width}:{_label(type_obj.target, budget, depth + 1, nested=nested)}"
     if cls == bn.TypeClass.ArrayTypeClass:
-        return f"{quals}arr{type_obj.count}:{_label(type_obj.element_type, budget, depth + 1)}"
+        return f"{quals}arr{type_obj.count}:{_label(type_obj.element_type, budget, depth + 1, nested=nested)}"
     if cls == bn.TypeClass.FunctionTypeClass:
-        params = ",".join(_label(p.type, budget, depth + 1) for p in type_obj.parameters)
+        params = ",".join(_label(p.type, budget, depth + 1, nested=nested) for p in type_obj.parameters)
         varargs = ",..." if bool(type_obj.has_variable_arguments) else ""
-        return f"fn:{_label(type_obj.return_value, budget, depth + 1)}({params}{varargs})"
+        return f"fn:{_label(type_obj.return_value, budget, depth + 1, nested=nested)}({params}{varargs})"
     if cls in (bn.TypeClass.StructureTypeClass, bn.TypeClass.EnumerationTypeClass):
-        members = getattr(type_obj, "members", None)
-        count = len(members) if isinstance(members, (list, tuple)) else 0
-        return f"{quals}{int(cls)}:{type_obj.width}:{count}"
+        if count is None and nested is not None and nested[0] > 0:
+            members = getattr(type_obj, "members", None)
+            count = len(members) if isinstance(members, (list, tuple)) else 0
+            nested[0] -= max(1, count)  # an empty one is still one call
+        return f"{quals}{int(cls)}:{type_obj.width}" + ("" if count is None else f":{count}")
     return str(type_obj)
 
 
-def fingerprint(type_obj: Any) -> int:
+def fingerprint(type_obj: Any, cancelled: Cancelled = None) -> int:
     """A CRC-32 of how a type reads back from the view (its class, width and members), for ownership checks.
 
     Each member contributes its name, offset (or value), bit position and
-    width and a bounded label of its type (see :func:`_label`).
+    width and a bounded label of its type (see :func:`_label`).  The members
+    of nested structures and enumerations are read only to count them, at
+    most :data:`NESTED_READS` of them in all (plus the one read that passes
+    that), so the work is the type's own member count plus a constant; the
+    result is the same as 1.0.0 stored for any type below that bound.
+    ``cancelled`` is polled once per :data:`POLL` members and raises
+    :class:`AnalysisCancelled`.
     """
     if type_obj is None:
         return 0
     try:
-        parts = [_label(type_obj, [LABEL_NODES]), str(getattr(type_obj, "width", ""))]
         members = getattr(type_obj, "members", None)
-        if isinstance(members, (list, tuple)):
-            for member in members:
+        listed = isinstance(members, (list, tuple))
+        nested = [NESTED_READS]
+        parts = [_label(type_obj, [LABEL_NODES], count=len(members) if listed else 0, nested=nested),
+                 str(getattr(type_obj, "width", ""))]
+        if listed:
+            for index, member in enumerate(members):
+                if index and index % POLL == 0:
+                    _check(cancelled, "checking types")
                 member_type = getattr(member, "type", None)
+                label = _label(member_type, [LABEL_NODES], nested=nested) if member_type is not None else ""
                 parts.append(f"{getattr(member, 'name', '')}:{getattr(member, 'offset', getattr(member, 'value', ''))}"
-                             f":{getattr(member, 'bit_position', 0)}:{getattr(member, 'bit_width', 0)}"
-                             f":{_label(member_type, [LABEL_NODES]) if member_type is not None else ''}")
+                             f":{getattr(member, 'bit_position', 0)}:{getattr(member, 'bit_width', 0)}:{label}")
         return zlib.crc32("\n".join(parts).encode("utf-8", "replace"))
+    except AnalysisCancelled:
+        raise
     except Exception:  # an unreadable type is never "ours": it is kept
         return 0
 
 
-def proto_fingerprint(type_obj: Any) -> int:
+def proto_fingerprint(type_obj: Any, cancelled: Cancelled = None) -> int:
     """A CRC-32 of a function type's return type, parameter types and varargs (names and convention left out).
 
     This is what an applied prototype still reads back as after the view's
-    analysis rebuilt the function's type.
+    analysis rebuilt the function's type.  Nested structures and enumerations
+    are counted as :func:`fingerprint` counts them.  ``cancelled`` is polled
+    once per :data:`POLL` parameters.
     """
     if type_obj is None:
         return 0
     try:
         budget = [LABEL_NODES]
-        parts = [_label(type_obj.return_value, budget)]
-        parts += [_label(p.type, budget) for p in type_obj.parameters]
+        nested = [NESTED_READS]
+        parts = [_label(type_obj.return_value, budget, nested=nested)]
+        for index, param in enumerate(type_obj.parameters):
+            if index and index % POLL == 0:
+                _check(cancelled, "checking prototypes")
+            parts.append(_label(param.type, budget, nested=nested))
         parts.append("..." if bool(type_obj.has_variable_arguments) else "")
         return zlib.crc32("\n".join(parts).encode("utf-8", "replace"))
+    except AnalysisCancelled:
+        raise
     except Exception:  # not a readable function type: never "ours"
         return 0
 
@@ -502,9 +577,21 @@ def stored_state(bv) -> OwnedState:
         return OwnedState()
 
 
-def locate_variables(bv, plan: ImportPlan, notes: Optional[List[str]] = None) -> Tuple[List[Tuple[VarDecl, int]],
-                                                                                         List[VarDecl]]:
-    """``(mapped (variable, address) pairs, unmapped variables)``: by DATASEC section and offset, then by symbol."""
+def _pace(index: int, total: int, cancelled: Cancelled, progress: Progress, what: str) -> None:
+    """Poll ``cancelled`` and report progress once per :data:`POLL` items (the caller polls before the first)."""
+    if index and index % POLL == 0:
+        _check(cancelled, what.lower())
+        if progress is not None:
+            progress(f"{what} ({index}/{total})")
+
+
+def locate_variables(bv, plan: ImportPlan, notes: Optional[List[str]] = None, cancelled: Cancelled = None,
+                     progress: Progress = None) -> Tuple[List[Tuple[VarDecl, int]], List[VarDecl]]:
+    """``(mapped (variable, address) pairs, unmapped variables)``: by DATASEC section and offset, then by symbol.
+
+    ``cancelled`` is polled once per :data:`POLL` variables (raising
+    :class:`AnalysisCancelled`) and ``progress`` told how far it got.
+    """
     sections = dict(getattr(bv, "sections", None) or {})
     if notes is not None:
         for name, size in plan.datasecs:
@@ -514,7 +601,9 @@ def locate_variables(bv, plan: ImportPlan, notes: Optional[List[str]] = None) ->
                              f"{section.end - section.start:#x} bytes")
     mapped: List[Tuple[VarDecl, int]] = []
     unmapped: List[VarDecl] = []
-    for var in plan.variables:
+    total = len(plan.variables)
+    for index, var in enumerate(plan.variables):
+        _pace(index, total, cancelled, progress, "Locating variables")
         address = None
         section = sections.get(var.section)
         if var.offset is not None and section is not None and section.start + var.offset + var.size <= section.end:
@@ -555,24 +644,34 @@ class _Applier:
         self.counts = counts
         self.cancelled = cancelled
         self.progress = progress
-        self.factory = TypeFactory(plan.ptr_size)
+        self.factory = TypeFactory(plan.ptr_size, cancelled)
         self.errors = _Errors(counts)
         self.types: Dict[str, int] = {}
         self.functions: Dict[int, int] = {}
         self.variables: Dict[int, int] = {}
         self.released: set = set()
         self._debug_functions: Optional[Set[int]] = None
+        #: Work (items plus their members, enumerators and parameters) since the last poll.
+        self._work = 0
 
-    def poll(self, index: int, text: str) -> None:
-        if index % POLL == 0:
+    def poll(self, index: int, text: str, work: int = 1) -> None:
+        """Poll and report progress at every :data:`POLL`-th item, and whenever :data:`POLL` units of work passed.
+
+        ``work`` is what the item at ``index`` takes (1 plus its elements), so
+        a few large items are polled between as often as many small ones.
+        """
+        self._work += work
+        if index % POLL == 0 or self._work >= POLL:
+            self._work = 0
             _check(self.cancelled, "applying BTF")
             if self.progress is not None:
                 self.progress(text)
 
-    def mine(self, owned: Dict[Any, int], key: Any, current: Any, measure: Callable[[Any], int] = fingerprint) -> bool:
+    def mine(self, owned: Dict[Any, int], key: Any, current: Any,
+             measure: Callable[[Any, Cancelled], int] = fingerprint) -> bool:
         """Whether ``current`` is still exactly what an earlier run left at ``key``."""
         recorded = owned.get(key)
-        return recorded is not None and recorded == measure(current)
+        return recorded is not None and recorded == measure(current, self.cancelled)
 
     def debug_functions(self) -> Set[int]:
         """Addresses of the functions whose type the view's debug information (DWARF, PDB, ...) provides."""
@@ -603,9 +702,10 @@ class _Applier:
     # -- types
     def apply_types(self) -> None:
         pending: List[Tuple[str, Any]] = []
+        sizes: List[int] = []
         total = len(self.plan.types)
         for index, (name, definition) in enumerate(self.plan.types):
-            self.poll(index, f"Building types ({index}/{total})")
+            self.poll(index, f"Building types ({index}/{total})", 1 + _elements(definition))
             try:
                 existing = self.bv.get_type_by_name(name)
             except Exception:
@@ -621,6 +721,9 @@ class _Applier:
                 continue
             try:
                 pending.append((name, self.factory.definition(definition)))
+                sizes.append(1 + _elements(definition))
+            except AnalysisCancelled:
+                raise
             except Exception as exc:
                 self.counts.types_failed += 1
                 self.errors.add(f"could not build type {plain(name)}: {exc}")
@@ -643,13 +746,13 @@ class _Applier:
                     self.errors.add(f"could not define type {plain(name)}: {inner}")
         _check(self.cancelled, "defining types")
         for index, (name, _type_obj) in enumerate(pending):
-            self.poll(index, f"Checking types ({index}/{len(pending)})")
+            self.poll(index, f"Checking types ({index}/{len(pending)})", sizes[index])
             try:
                 found = self.bv.get_type_by_name(name)
             except Exception:
                 found = None
             if found is not None:
-                self.types[name] = fingerprint(found)
+                self.types[name] = fingerprint(found, self.cancelled)
                 self.counts.types_defined += 1
 
     def _type_progress(self, current: int, total: int) -> bool:
@@ -661,7 +764,7 @@ class _Applier:
     def apply_prototypes(self) -> None:
         total = len(self.plan.prototypes)
         for index, decl in enumerate(self.plan.prototypes):
-            self.poll(index, f"Applying prototypes ({index}/{total})")
+            self.poll(index, f"Applying prototypes ({index}/{total})", 1 + _elements(decl))
             try:
                 functions = list(self.bv.get_functions_by_name(decl.name) or [])
             except Exception as exc:
@@ -682,13 +785,15 @@ class _Applier:
                 try:
                     func_type = self.factory.prototype(decl, function.calling_convention)
                     function.set_user_type(func_type)
+                except AnalysisCancelled:
+                    raise
                 except Exception as exc:
                     self.counts.prototypes_failed += 1
                     self.errors.add(f"could not set the prototype of {plain(decl.name)} at {start:#x}: {exc}")
                     continue
                 self.counts.prototypes_applied += 1
                 # The type as built: function.type is the analysis' view of it, which may lag until analysis runs.
-                self.functions[start] = proto_fingerprint(func_type)
+                self.functions[start] = proto_fingerprint(func_type, self.cancelled)
 
     def keep_function(self, function: Any, start: int) -> bool:
         """A function typed by the user, another plugin or debug information, and not by an earlier run."""
@@ -716,7 +821,7 @@ class _Applier:
                     self.bv.define_user_data_var(address, self.factory.make(var.type))
                     self.counts.variables_typed += 1
                     found = self.bv.get_data_var_at(address)
-                    self.variables[address] = fingerprint(found.type if found is not None else None)
+                    self.variables[address] = fingerprint(found.type if found is not None else None, self.cancelled)
                 if self.bv.get_symbol_at(address) is None:
                     self.bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, address, plain(var.name, 1024)))
                     self.counts.symbols_defined += 1
@@ -730,7 +835,7 @@ class _Applier:
     def apply_externs(self) -> None:
         total = len(self.plan.externs)
         for index, decl in enumerate(self.plan.externs):
-            self.poll(index, f"Typing imported functions ({index}/{total})")
+            self.poll(index, f"Typing imported functions ({index}/{total})", 1 + _elements(decl))
             for symbol, address in _import_symbols(self.bv, decl.name):
                 self.counts.externs_found += 1
                 try:
@@ -745,7 +850,7 @@ class _Applier:
                     self.bv.define_user_data_var(address, func_type)
                     self.counts.externs_typed += 1
                     found = self.bv.get_data_var_at(address)
-                    self.variables[address] = fingerprint(found.type if found is not None else None)
+                    self.variables[address] = fingerprint(found.type if found is not None else None, self.cancelled)
                 except AnalysisCancelled:
                     raise
                 except Exception as exc:
@@ -791,7 +896,12 @@ def apply_plan(bv, plan: ImportPlan, options: ApplyOptions = ApplyOptions(), *, 
     """
     counts = ApplyCounts(applied=True)
     owned = stored_state(bv)
-    mapped, unmapped = locate_variables(bv, plan, counts.notes)
+    try:
+        mapped, unmapped = locate_variables(bv, plan, counts.notes, cancelled, progress)
+    except AnalysisCancelled:
+        counts.cancelled = True
+        log("warn", "cancelled while applying BTF; nothing was changed")
+        return counts
     counts.unmapped = unmapped
     counts.variables_mapped = len(mapped)
     applier = _Applier(bv, plan, options, owned, counts, cancelled, progress)
@@ -819,13 +929,21 @@ def apply_plan(bv, plan: ImportPlan, options: ApplyOptions = ApplyOptions(), *, 
     return counts
 
 
-def preview_counts(bv, plan: ImportPlan) -> ApplyCounts:
-    """What a report without changes can say about the view: which functions and variables would be found."""
+def preview_counts(bv, plan: ImportPlan, cancelled: Cancelled = None, progress: Progress = None) -> ApplyCounts:
+    """What a report without changes can say about the view: which functions and variables would be found.
+
+    Every lookup is an API call, so ``cancelled`` is polled once per
+    :data:`POLL` of them (raising :class:`AnalysisCancelled`) and ``progress``
+    told how far it got.
+    """
     counts = ApplyCounts(applied=False)
-    mapped, unmapped = locate_variables(bv, plan, counts.notes)
+    mapped, unmapped = locate_variables(bv, plan, counts.notes, cancelled, progress)
     counts.unmapped = unmapped
     counts.variables_mapped = len(mapped)
-    for decl in plan.prototypes:
+    total = len(plan.prototypes)
+    _check(cancelled, "looking up functions")
+    for index, decl in enumerate(plan.prototypes):
+        _pace(index, total, cancelled, progress, "Looking up functions")
         try:
             found = len(bv.get_functions_by_name(decl.name) or [])
         except Exception:
@@ -836,7 +954,9 @@ def preview_counts(bv, plan: ImportPlan) -> ApplyCounts:
             counts.prototypes_missing += 1
             if len(counts.missing_functions) < MAX_LISTED:
                 counts.missing_functions.append(decl.name)
-    for decl in plan.externs:
+    total = len(plan.externs)
+    for index, decl in enumerate(plan.externs):
+        _pace(index, total, cancelled, progress, "Looking up imported functions")
         try:
             counts.externs_found += len(_import_symbols(bv, decl.name))
         except Exception:  # a view without symbols finds none

@@ -365,3 +365,35 @@ def test_the_architecture_reaches_the_planner(monkeypatch):
     monkeypatch.setattr(plugin, "build_plan", spy)
     assert plugin.import_from_view(elf_view(kernel_corpus(4).data, ptr=4)).completed
     assert seen[-1]["arch_hint"] == "x86" and seen[-1]["extern_names"] is None and not seen[-1]["split_only"]
+
+
+def test_a_report_cancelled_while_the_view_is_searched_by_name_is_not_shown():
+    view = elf_view(KERNEL.data)
+    real = view.get_functions_by_name
+
+    def cancel_while_looking(name, plat=None, ordered_filter=None):
+        bn.TASKS[-1].cancel()  # the user presses Cancel while the report's lookups run
+        return real(name, plat, ordered_filter)
+
+    view.get_functions_by_name = cancel_while_looking
+    task = plugin.show_report_command(view)
+    assert not task.completed and not bn.REPORTS and task.counts is None
+    assert any(level == "warn" and "cancelled while preparing the report" in t for level, t, _g in bn.LOG)
+    assert not any("(no changes made)" in t for _l, t, _g in bn.LOG)
+    assert "BTF Type Import: Looking up functions and variables" in task.progress_history
+
+
+@pytest.mark.parametrize("apply", [True, False])
+def test_a_cancel_pressed_after_planning_stops_before_the_view_is_used(monkeypatch, apply):
+    real = plugin.build_plan
+
+    def plan_then_cancel(btf, **kwargs):
+        result = real(btf, **kwargs)
+        bn.TASKS[-1].cancel()
+        return result
+
+    monkeypatch.setattr(plugin, "build_plan", plan_then_cancel)
+    view = elf_view(KERNEL.data)
+    task = plugin.import_from_view(view) if apply else plugin.show_report_command(view)
+    assert not task.completed and not bn.REPORTS and view.user_types == {} and view.mutations == []
+    assert any("cancelled while planning the import" in t for _l, t, _g in bn.LOG)

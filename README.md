@@ -28,8 +28,9 @@ from the `BTF Type Import` logger.
   its alignment. A struct whose members or size break natural alignment (the
   kernel's `__packed`) is marked packed so its size stays the BTF size; on
   32-bit x86 the i386 ABI alignment of 8-byte scalars (4 bytes) counts as
-  natural. Anonymous structs and unions
-  are written inline, `typedef struct {...} name` becomes a struct called
+  natural. A plain `char` keeps the signedness its BTF records (unsigned on
+  arm64, and on every architecture since Linux 6.2). Anonymous structs and
+  unions are written inline, `typedef struct {...} name` becomes a struct called
   `name`, and anonymous enums are named after their first enumerator
   (`anon_enum_<FIRST>`). Named references carry their width and alignment,
   so members whose type is defined later, or only declared (FWD), keep their
@@ -63,13 +64,19 @@ from the `BTF Type Import` logger.
   but not their members: those types are referenced by name, with their
   size, and are not defined, so a module import never replaces the full
   kernel types an earlier import defined. With `btf_import.baseFile` set to
-  the kernel's BTF, the distilled base is relocated onto it by kind, name and
-  size (as libbpf does when it loads such a module) and the kernel types the
-  module uses are defined in full. A module without `.BTF.base` uses the file
-  in `btf_import.baseFile` (the UI asks for it when that is empty); a base
-  whose strings do not line up with the module's references is refused
-  instead of producing wrong types. Only the module's own types and the base
-  types they use are defined.
+  the kernel's BTF, the distilled base is relocated onto it as libbpf
+  relocates it when it loads such a module: by kind and name; integers,
+  floats and enums also by size, an integer also by encoding; a struct or
+  union also by size when the module holds it by value or the kernel has
+  more than one struct or union of that name, refused when several of that
+  size remain. Where several kernel types match a forward declaration, an
+  integer, a float or an enum, one of them is used (a full definition
+  first) where libbpf refuses. The kernel
+  types the module uses are then defined in full. A module without
+  `.BTF.base` uses the file in `btf_import.baseFile` (the UI asks for it
+  when that is empty); a base whose strings do not line up with the
+  module's references is refused instead of producing wrong types. Only the
+  module's own types and the base types they use are defined.
 - **The format.** BTF kinds 0 to 22, the 7-bit kind and 24-bit `vlen`
   fields and the layout section added for Linux 7.4 (in the 7.4 release
   candidates), which also lets unknown future kinds be skipped; a changed
@@ -202,9 +209,17 @@ print(parsed.count, len(result.types), len(result.prototypes), len(result.variab
   variables are found by symbol name only.
 - Whether an earlier import's item was changed since is judged by a
   fingerprint of how it reads back from the view (its class, width and
-  members, each member's type by name or as a short summary; for a
+  members, each member's type by name or as a short summary, a nested
+  structure or enumeration by its class, width and number of members; for a
   prototype, its return and parameter types); a change that leaves all of
-  these the same is not noticed.
+  these the same is not noticed. Past 4096 nested members in one item, the
+  further nested structures and enumerations count by class and width only,
+  so checking a type stays cheap however large the types it holds are.
+- A distilled base does not record the alignment of the kernel structs it
+  keeps. It is taken as at most their size's natural alignment and a
+  pointer's, lowered by where the module places them (their offset and the
+  size of the struct holding them), so such a member alone never marks a
+  struct packed.
 - Cross-checking the imported types against DWARF is left as a manual step
   (Binary Ninja's own DWARF import).
 
@@ -246,7 +261,7 @@ variable turns them on:
 |---|---|
 | `BTF_IMPORT_SAMPLES` | A directory: parses and plans every `.btf`, `vmlinux`, `.ko` and `.tar.xz` below it and checks that every named struct's planned members reproduce the BTF bit offsets and sizes and that every bitfield is kept. |
 | `BTF_IMPORT_BPFTOOL_RAW` | A directory of `X.btf` files, each next to `X.btf.txt` from `bpftool btf dump file X.btf format raw`: compares every type id (kind, name, size, members, enum values, FUNC linkage, DATASEC entries) with bpftool's dump. |
-| `BTF_IMPORT_PERF` | `1`: parses and plans the largest `BTF_IMPORT_SAMPLES` blob under a generous time bound. |
+| `BTF_IMPORT_PERF` | `1`: also asserts CPU-time bounds in the fuzz, hostile-input and fingerprint tests, and (with `BTF_IMPORT_SAMPLES`) parses and plans the largest sample blob under a generous time bound. Any other value, or none, leaves every time bound unchecked. |
 | `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stand-in with its sources (the usual install locations are tried without it). |
 
 ## License

@@ -49,8 +49,8 @@ SEED = 20261216
 INTERESTING = (0, 1, 0x7F, 0xFF, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFF, 1 << 24)
 #: CPU seconds the fuzz runs above ``test_the_whole_module_stays_fast`` may take together.
 MODULE_BUDGET = 120.0
-#: Elapsed-time bounds are machine-dependent and asserted only when BTF_IMPORT_PERF is set.
-PERF = bool(os.environ.get("BTF_IMPORT_PERF"))
+#: Elapsed-time bounds are machine-dependent and asserted only when BTF_IMPORT_PERF is 1.
+PERF = os.environ.get("BTF_IMPORT_PERF", "") == "1"
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -503,8 +503,27 @@ def test_split_checks_on_mutated_blobs():
 NAME_POOL = ("a", "b", "x", "list_head", "int", "foo", "", "", "")
 
 
-def random_graph(rng: random.Random, builder: BtfBuilder, count: int) -> None:
-    """``count`` random records on ``builder``: references may point forward, backward, at themselves or nowhere."""
+def fan_out(rng: random.Random, builder: BtfBuilder, ref) -> None:
+    """Anonymous structs holding the level below several times by value, under several same-named structs."""
+    below = ref()
+    for _level in range(rng.randint(1, 5)):
+        width = rng.randint(1, 8)
+        members = [(rng.choice(("m", "n", "")), below if rng.random() < 0.8 else ref(), rng.choice((0, 32)) * k,
+                    rng.choice((0, 0, 3))) for k in range(width)]
+        below = builder.struct("", rng.choice((4, 8, 64)), members, union=rng.random() < 0.2)
+    name = rng.choice(("x", "list_head", "foo"))
+    for _copy in range(rng.randint(2, 4)):
+        top = [(f"f{k}", below, 0) for k in range(rng.randint(1, 6))]
+        if rng.random() < 0.3:
+            top.append(("p", builder.ptr(below), 64))
+        builder.struct(name, rng.choice((8, 64)), top, union=rng.random() < 0.1)
+
+
+def random_graph(rng: random.Random, builder: BtfBuilder, count: int, fan: bool = False) -> None:
+    """``count`` random records on ``builder``: references may point forward, backward, at themselves or nowhere.
+
+    ``fan`` also writes wide anonymous fan-out under duplicate struct names (:func:`fan_out`) now and then.
+    """
     first = builder.next_id
 
     def ref() -> int:
@@ -519,6 +538,9 @@ def random_graph(rng: random.Random, builder: BtfBuilder, count: int) -> None:
         return rng.choice(NAME_POOL)
 
     for _ in range(count):
+        if fan and rng.random() < 0.15:
+            fan_out(rng, builder, ref)
+            continue
         roll = rng.random()
         if roll < 0.18:
             members = []
@@ -585,3 +607,26 @@ def test_random_type_graphs_plan_quickly_and_without_internal_errors():
         assert not any("internal error" in w for w in result.warnings), (iteration, result.warnings)
     if PERF:
         assert slowest < 5.0, slowest
+
+
+def test_random_fan_out_under_duplicate_names_plans_without_internal_errors():
+    """Same-named structs over shared anonymous fan-out: their comparison keys stay small and planning completes."""
+    rng = random.Random(SEED + 41)
+    planned = 0
+    for iteration in range(ITERATIONS):
+        base = BtfBuilder()
+        base.int_("long int", 8, 1)
+        random_graph(rng, base, rng.randint(1, 30), fan=True)
+        split = rng.random() < 0.3
+        try:
+            parsed = reader.parse(base.build())
+            if split:
+                module = BtfBuilder(base=base)
+                random_graph(rng, module, rng.randint(1, 20), fan=True)
+                parsed = reader.parse(module.build(), base=dataclasses.replace(parsed, distilled=rng.random() < 0.5))
+        except ParseError:
+            continue
+        result = build_plan(parsed, ptr_size_hint=8, split_only=split)
+        assert not any("internal error" in w for w in result.warnings), (iteration, result.warnings)
+        planned += 1
+    assert planned > ITERATIONS // 2

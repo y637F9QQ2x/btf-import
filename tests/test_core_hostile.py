@@ -11,7 +11,7 @@ import zlib
 
 import pytest
 
-from btf_import.core import archive, btf as reader, elf, locate
+from btf_import.core import archive, btf as reader, elf, locate, plan as P
 from btf_import.core.errors import AnalysisCancelled, LimitError, ParseError
 from btf_import.core.model import MAX_DEPTH
 from btf_import.core.plan import Array, Bytes, Func, Inline, Ptr, Qual, Void, build_plan
@@ -21,8 +21,8 @@ from btfgen import (ARRAY, CONST, SIGNED, STRUCT, TYPEDEF, BtfBuilder, elf_file,
 
 #: A loose bound that only catches algorithmic blow-ups (not a benchmark).
 BOUND = 20.0
-#: Elapsed-time bounds are machine-dependent and asserted only when BTF_IMPORT_PERF is set.
-PERF = bool(os.environ.get("BTF_IMPORT_PERF"))
+#: Elapsed-time bounds are machine-dependent and asserted only when BTF_IMPORT_PERF is 1.
+PERF = os.environ.get("BTF_IMPORT_PERF", "") == "1"
 #: Seconds one test may run before the watchdog dumps every stack and ends the run (a hang, not a failure).
 WATCHDOG = 300.0
 
@@ -412,3 +412,65 @@ def test_a_huge_section_header_entry_size_is_refused():
     struct.pack_into("<H", data, 0x3C, 1)
     with pytest.raises(LimitError, match="above 4096"):
         elf.find_sections(lambda o, n: bytes(data[o:o + n]), len(data))
+
+
+# --------------------------------------------------------------------------- shapes from the 1.0.0 audit
+
+
+def test_same_named_structs_over_a_four_level_anonymous_fan_out(monkeypatch):
+    """Two same-named S over A1 > A2 > A3 (N members each): comparing them is linear, not N^4 (minutes at N=300)."""
+    n = 300
+    b = BtfBuilder()
+    i = b.int_("int", 4, SIGNED)
+    a3 = b.struct("", 4, [(f"m{k}", i, 0) for k in range(n)])
+    a2 = b.struct("", 4, [(f"m{k}", a3, 0) for k in range(n)])
+    a1 = b.struct("", 4, [(f"m{k}", a2, 0) for k in range(n)])
+    b.struct("S", 4, [(f"m{k}", a1, 0) for k in range(n)])
+    b.struct("S", 4, [(f"m{k}", a1, 0) for k in range(n)])
+    planners = []
+
+    class Recording(P._Planner):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            planners.append(self)
+
+    monkeypatch.setattr(P, "_Planner", Recording)
+    result = planned(b)
+    assert [name for name, _d in result.types] == ["S"] and result.renamed == ()
+    table = planners[0].key_table
+    assert 0 < len(table) <= 5 * n  # numbered keys: O(total members)
+
+    def atoms(value) -> int:
+        return sum(atoms(part) for part in value) if isinstance(value, tuple) else 1
+
+    assert sum(atoms(key) for key in table) <= 10 * 5 * n  # keys hold their children's numbers, not their keys
+
+
+def test_relocation_looks_each_distilled_type_up_in_constant_time(monkeypatch):
+    """W distilled structs named x and K full-base structs named x: O(W + K) work, not W x K."""
+    w = k = 3000
+    d = BtfBuilder()
+    shells = [d.struct("x", 1, []) for _n in range(w)]
+    m = BtfBuilder(base=d)
+    m.struct("holder", w, [(f"f{n}", shell, 8 * n) for n, shell in enumerate(shells)])
+    full = BtfBuilder()
+    i = full.int_("int", 4, SIGNED)
+    for _n in range(k):
+        full.struct("x", 2, [("v", i, 0)])
+    indexes = []
+
+    class Recording(reader._RelocIndex):
+        def __init__(self):
+            super().__init__()
+            indexes.append(self)
+
+    monkeypatch.setattr(reader, "_RelocIndex", Recording)
+    polls = []
+    split = reader.parse(m.build(), base=reader.parse(d.build()))
+    with pytest.raises(ParseError, match=f"{w} of the types the module uses are not in it"):
+        reader.relocate(split, reader.parse(full.build()), lambda: polls.append(1) or False)
+    assert indexes[0].probes <= w + k + 2
+    full.struct("x", 1, [("c", i, 0)])  # one of the size the module embeds: every x maps to it
+    moved = reader.relocate(split, reader.parse(full.build()), lambda: polls.append(1) or False)
+    assert {mm.type_id for mm in moved.get(moved.first_id).members} == {moved.base.last_id}
+    assert indexes[1].probes <= w + k + 3 and polls

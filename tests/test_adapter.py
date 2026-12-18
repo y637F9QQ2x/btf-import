@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import time
+import zlib
 
 import binaryninja as bn
 import pytest
@@ -567,7 +568,7 @@ def test_fingerprints_stay_small_for_types_that_share_parts():
     holder = factory.definition(StructDef("h", False, 8, 8, False, (MemberDef("cb", 0, 0, 0, Ptr(func)),)))
     started = time.process_time()
     assert adapter.fingerprint(holder) != 0 and adapter.proto_fingerprint(factory.make(func)) != 0
-    if os.environ.get("BTF_IMPORT_PERF"):
+    if os.environ.get("BTF_IMPORT_PERF", "") == "1":
         assert time.process_time() - started < 5
     assert adapter.proto_fingerprint(None) == 0 and adapter.proto_fingerprint(bn.Type.int(4)) == 0
     assert adapter.fingerprint(factory.make(Qual(Array(Char(), 4), True, False))) != 0
@@ -716,3 +717,248 @@ def test_reading_a_file_can_be_cancelled(tmp_path):
     elf_path.write_bytes(elf_file([(".BTF", KERNEL.data)]))
     with pytest.raises(AnalysisCancelled):
         adapter.read_file_btf(str(elf_path), cancelled=lambda: True)
+
+
+# --------------------------------------------------------------------------- 1.0.0 audit follow-ups
+
+
+def _counting_members(monkeypatch):
+    """Count the member objects every read of ``Type.members`` builds (Binary Ninja builds each one)."""
+    built = []
+    real = bn.Type.members
+
+    def members(self):
+        result = real.fget(self)
+        built.append(len(result))
+        return result
+
+    monkeypatch.setattr(bn.Type, "members", property(members))
+    return built
+
+
+def test_a_fingerprint_reads_only_the_type_s_own_members(monkeypatch):
+    factory = adapter.TypeFactory(8)
+    inner = StructDef(None, False, 300, 1, False, tuple(MemberDef(f"c{n}", n, 0, 0, Char()) for n in range(300)))
+    outer = factory.definition(StructDef("outer", False, 300 * 1000, 1, False, tuple(
+        MemberDef(f"b{n}", 300 * n, 0, 0, Inline(inner)) for n in range(1000))))
+    enum = factory.definition(EnumDef("e", 4, False, tuple((f"V{n}", n) for n in range(600))))
+    built = _counting_members(monkeypatch)
+    assert adapter.fingerprint(outer) != 0
+    assert sum(built) <= 1000 + adapter.NESTED_READS + 300 < 1000 * 300 // 50  # not 1000 x 300 inner members
+    built.clear()
+    assert adapter.fingerprint(enum) != 0 and sum(built) == 600
+    calls = []
+    with pytest.raises(AnalysisCancelled):
+        adapter.fingerprint(outer, lambda: calls.append(1) or len(calls) > 1)
+    assert len(calls) == 2  # polled once per POLL members
+    plain_struct = factory.definition(StructDef("s", False, 4, 4, False, (MemberDef("a", 0, 0, 0, Int(4, True)),)))
+    assert adapter.fingerprint(plain_struct, lambda: True) != 0  # small types finish before any poll
+    func = factory.make(Func(Void(), tuple((f"p{n}", Int(4, True)) for n in range(600)), False))
+    with pytest.raises(AnalysisCancelled):
+        adapter.proto_fingerprint(func, lambda: True)
+    assert adapter.proto_fingerprint(func) != 0
+
+
+def test_checking_a_large_defined_type_can_be_cancelled(monkeypatch):
+    big = StructDef("big", False, 4000, 1, False, tuple(MemberDef(f"m{n}", n, 0, 0, Char()) for n in range(4000)))
+    plan = dataclasses.replace(plan_of(), types=(("big", big),), prototypes=(), variables=(), externs=())
+    flag = []
+
+    def progress(text):
+        if text.startswith("Checking types"):
+            flag.append(1)
+
+    real = adapter.fingerprint
+    calls = []
+
+    def spy(type_obj, cancelled=None):
+        calls.append(type_obj)
+        return real(type_obj, cancelled)
+
+    monkeypatch.setattr(adapter, "fingerprint", spy)
+    counts = adapter.apply_plan(elf_view(KERNEL.data), plan, cancelled=lambda: bool(flag), progress=progress)
+    assert counts.cancelled and counts.reverted and calls  # cancelled inside the fingerprint of "big"
+
+
+def test_type_building_polls_inside_large_types():
+    calls = []
+
+    def cancel_on_the_second_poll():
+        calls.append(1)
+        return len(calls) > 1
+
+    factory = adapter.TypeFactory(8, cancel_on_the_second_poll)
+    wide = StructDef("wide", False, 10000, 1, False, tuple(MemberDef(f"m{n}", n, 0, 0, Char()) for n in range(10000)))
+    with pytest.raises(AnalysisCancelled):
+        factory.definition(wide)
+    assert len(calls) == 2
+    for item in (EnumDef("e", 4, False, tuple((f"V{n}", n) for n in range(10000))),
+                 TypedefDef("f", Func(Void(), tuple((f"p{n}", Int(4, True)) for n in range(10000)), False))):
+        calls.clear()
+        with pytest.raises(AnalysisCancelled):
+            adapter.TypeFactory(8, cancel_on_the_second_poll).definition(item)
+        assert len(calls) == 2
+    values = tuple((f"V{n}", n - 5000) for n in range(10000))
+    built = adapter.TypeFactory(8).definition(EnumDef("e", 4, True, values))
+    assert [(m.name, m.value) for m in built.members] == list(values) and built.signed and built.width == 4
+    small = adapter.TypeFactory(8, lambda: True).definition(EnumDef("s", 4, False, (("A", 1),)))
+    assert [m.name for m in small.members] == ["A"]  # nothing to poll
+
+
+def test_type_building_counts_small_nested_types_together():
+    """200 anonymous structs of 200 members inside one struct: no type reaches POLL members, yet it is polled."""
+    inner = [Inline(StructDef(None, False, 200, 1, False,
+                              tuple(MemberDef(f"c{k}", k, 0, 0, Char()) for k in range(200)))) for _n in range(200)]
+    outer = StructDef("outer", False, 200 * 200, 1, False,
+                      tuple(MemberDef(f"s{n}", 200 * n, 0, 0, ir) for n, ir in enumerate(inner)))
+    calls = []
+    factory = adapter.TypeFactory(8, lambda: calls.append(1) or len(calls) > 3)
+    with pytest.raises(AnalysisCancelled):
+        factory.definition(outer)
+    assert len(calls) == 4
+    counted = []
+    built = adapter.TypeFactory(8, lambda: counted.append(1) or False).definition(outer)
+    assert len(built.members) == 200 and len(counted) >= 2 * 200 * 200 // adapter.POLL - 1
+
+
+def test_a_large_type_can_be_cancelled_while_it_is_built():
+    wide = StructDef("wide", False, 10000, 1, False, tuple(MemberDef(f"m{n}", n, 0, 0, Char()) for n in range(10000)))
+    plan = dataclasses.replace(plan_of(), types=(("wide", wide),) + plan_of().types)
+    calls = []
+    view = elf_view(KERNEL.data)
+    counts = adapter.apply_plan(view, plan, cancelled=lambda: calls.append(1) or len(calls) > 1)
+    assert counts.cancelled and counts.reverted and view.user_types == {} and len(calls) == 2
+
+
+def test_the_apply_loops_poll_by_work_not_only_by_item_count():
+    many = tuple((f"s{n}", StructDef(f"s{n}", False, 100, 1, False,
+                                     tuple(MemberDef(f"m{k}", k, 0, 0, Char()) for k in range(100))))
+                 for n in range(300))
+    plan = dataclasses.replace(plan_of(), types=many, prototypes=(), variables=(), externs=())
+    seen = []
+    adapter.apply_plan(elf_view(KERNEL.data), plan, progress=seen.append)
+    building = [text for text in seen if text.startswith("Building types")]
+    assert len(building) >= 100  # one poll per POLL members (100 x 300 of them), not one per 256 types
+
+
+def test_an_unsigned_plain_char_is_built_unsigned():
+    factory = adapter.TypeFactory(8)
+    unsigned, signed = factory.make(Char(False)), factory.make(Char(True))
+    assert (unsigned.width, unsigned.signed, str(unsigned)) == (1, False, "char")
+    assert (signed.width, signed.signed, str(signed)) == (1, True, "char")
+    b = BtfBuilder()
+    b.int_("long int", 8, SIGNED)
+    char = b.int_("char", 1)
+    b.struct("task", 16, [("comm", b.array(char, 16, char), 0)])
+    task = factory.definition(dict(build_plan(parse(b.build())).types)["task"])
+    assert task.members[0].type.target.signed is False
+
+
+def _label_1_0_0(type_obj, budget, depth=0):
+    """The fingerprint label of release 1.0.0, restated: it read every nested structure's members to count them."""
+    if type_obj is None:
+        return ""
+    if budget[0] <= 0 or depth > 8:
+        return "..."
+    budget[0] -= 1
+    cls = getattr(type_obj, "type_class", None)
+    quals = ("c" if bool(getattr(type_obj, "const", False)) else "") + \
+        ("v" if bool(getattr(type_obj, "volatile", False)) else "")
+    if cls == TC.NamedTypeReferenceClass:
+        return f"{quals}ref:{int(getattr(type_obj, 'named_type_class', 0))}:{type_obj.name}"
+    if cls == TC.PointerTypeClass:
+        return f"{quals}ptr{type_obj.width}:{_label_1_0_0(type_obj.target, budget, depth + 1)}"
+    if cls == TC.ArrayTypeClass:
+        return f"{quals}arr{type_obj.count}:{_label_1_0_0(type_obj.element_type, budget, depth + 1)}"
+    if cls == TC.FunctionTypeClass:
+        params = ",".join(_label_1_0_0(p.type, budget, depth + 1) for p in type_obj.parameters)
+        varargs = ",..." if bool(type_obj.has_variable_arguments) else ""
+        return f"fn:{_label_1_0_0(type_obj.return_value, budget, depth + 1)}({params}{varargs})"
+    if cls in (TC.StructureTypeClass, TC.EnumerationTypeClass):
+        members = getattr(type_obj, "members", None)
+        count = len(members) if isinstance(members, (list, tuple)) else 0
+        return f"{quals}{int(cls)}:{type_obj.width}:{count}"
+    return str(type_obj)
+
+
+def _fingerprint_1_0_0(type_obj):
+    parts = [_label_1_0_0(type_obj, [adapter.LABEL_NODES]), str(getattr(type_obj, "width", ""))]
+    members = getattr(type_obj, "members", None)
+    if isinstance(members, (list, tuple)):
+        for member in members:
+            member_type = getattr(member, "type", None)
+            parts.append(f"{getattr(member, 'name', '')}:{getattr(member, 'offset', getattr(member, 'value', ''))}"
+                         f":{getattr(member, 'bit_position', 0)}:{getattr(member, 'bit_width', 0)}"
+                         f":{_label_1_0_0(member_type, [adapter.LABEL_NODES]) if member_type is not None else ''}")
+    return zlib.crc32("\n".join(parts).encode("utf-8", "replace"))
+
+
+def _proto_fingerprint_1_0_0(type_obj):
+    budget = [adapter.LABEL_NODES]
+    parts = [_label_1_0_0(type_obj.return_value, budget)] + [_label_1_0_0(p.type, budget) for p in type_obj.parameters]
+    parts.append("..." if bool(type_obj.has_variable_arguments) else "")
+    return zlib.crc32("\n".join(parts).encode("utf-8", "replace"))
+
+
+def test_fingerprints_match_what_release_1_0_0_stored():
+    """An upgrade keeps the ownership 1.0.0 recorded: a re-import still replaces the types that import defined."""
+    factory = adapter.TypeFactory(8)
+    union = Inline(StructDef(None, True, 8, 8, False, (MemberDef("a", 0, 0, 0, Int(8, True)),
+                                                       MemberDef("b", 0, 0, 0, Ptr(Void())))))
+    anon_enum = Inline(EnumDef(None, 4, False, (("X", 0), ("Y", 1))))
+    outer = factory.definition(StructDef("outer", False, 48, 8, False, (
+        MemberDef("u", 0, 0, 0, union), MemberDef("p", 8, 0, 0, Ptr(union)),
+        MemberDef("e", 16, 0, 0, Array(anon_enum, 2)), MemberDef("cb", 24, 0, 0, Ptr(Func(Void(), (("s", Ptr(union)),),
+                                                                                         False))),
+        MemberDef("n", 32, 0, 0, Named("struct", "list_head", 16, 8)))))
+    assert adapter.fingerprint(outer) == _fingerprint_1_0_0(outer) != 0
+    proto = factory.make(Func(Int(4, True), (("x", union), ("y", anon_enum), ("z", Ptr(union))), False))
+    assert adapter.proto_fingerprint(proto) == _proto_fingerprint_1_0_0(proto) != 0
+    view = elf_view(KERNEL.data)
+    adapter.apply_plan(view, plan_of())
+    assert view.user_types and all(adapter.fingerprint(t) == _fingerprint_1_0_0(t) for t in view.user_types.values())
+    protos = [factory.prototype(decl) for decl in plan_of().prototypes]
+    assert protos and all(adapter.proto_fingerprint(p) == _proto_fingerprint_1_0_0(p) for p in protos)
+    state = view.query_metadata(STATE_KEY)  # as 1.0.0 would have stored it
+    state["types"] = [[name, _fingerprint_1_0_0(view.get_type_by_name(name))] for name, _fp in state["types"]]
+    view.store_metadata(STATE_KEY, state)
+    again = adapter.apply_plan(view, plan_of())
+    assert again.types_kept == 0 and again.types_defined == len(state["types"])
+
+
+def test_a_fingerprint_past_the_nested_bound_is_stable():
+    factory = adapter.TypeFactory(8)
+    chars = tuple(MemberDef(f"c{n}", n, 0, 0, Char()) for n in range(300))
+    inner = Inline(StructDef(None, False, 300, 1, False, chars))
+    outer = factory.definition(StructDef("outer", False, 300 * 100, 1, False, tuple(
+        MemberDef(f"b{n}", 300 * n, 0, 0, inner) for n in range(100))))
+    first = adapter.fingerprint(outer)
+    assert first == adapter.fingerprint(outer) != 0  # the bound is per call: the same type reads back the same
+    renamed = factory.definition(StructDef("outer", False, 300 * 100, 1, False, tuple(
+        MemberDef(f"r{n}", 300 * n, 0, 0, inner) for n in range(100))))
+    assert adapter.fingerprint(renamed) != first
+    empty = Inline(StructDef(None, False, 0, 1, False, ()))
+    many = factory.definition(StructDef("many", False, 1, 1, False, tuple(
+        MemberDef(f"z{n}", 0, 0, 0, empty) for n in range(adapter.NESTED_READS + 10))))
+    assert adapter.fingerprint(many) == adapter.fingerprint(many) != 0  # empty nested ones count as one read each
+
+
+def test_the_report_only_lookups_poll_for_cancellation(monkeypatch):
+    monkeypatch.setattr(adapter, "POLL", 2)
+    view = elf_view(KERNEL.data)
+    seen = []
+    counts = adapter.preview_counts(view, plan_of(), cancelled=lambda: False, progress=seen.append)
+    assert counts.functions_found == 4 and "Locating variables (2/3)" in seen
+    assert "Looking up functions (2/4)" in seen
+    with pytest.raises(AnalysisCancelled, match="locating variables"):
+        adapter.preview_counts(view, plan_of(), cancelled=lambda: True)
+    calls = []
+    with pytest.raises(AnalysisCancelled, match="looking up functions"):
+        adapter.preview_counts(view, plan_of(), cancelled=lambda: calls.append(1) or len(calls) > 1)
+    externs = dataclasses.replace(plan_of(), variables=(), prototypes=(), externs=tuple(
+        FuncDecl(f"f{n}", Void(), (), False, 1, n) for n in range(3)))
+    with pytest.raises(AnalysisCancelled, match="looking up imported functions"):
+        adapter.preview_counts(view, externs, cancelled=lambda: calls.append(1) or len(calls) > 3)
+    cancelled = adapter.apply_plan(view, plan_of(), cancelled=lambda: True)
+    assert cancelled.cancelled and not cancelled.reverted and view.user_types == {}
+    assert any("nothing was changed" in t for _l, t, _g in bn.LOG)

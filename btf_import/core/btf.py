@@ -569,8 +569,9 @@ def looks_distilled(btf: Btf) -> bool:
 # --------------------------------------------------------------------------- relocation onto a full base
 
 
-#: Kinds a distilled base holds; each is matched in the full base by class, name and size.
+#: Kinds a distilled base holds; each is matched in the full base by class and name (and size where libbpf does).
 _RELOC_KINDS = frozenset((KIND_INT, KIND_FLOAT, KIND_STRUCT, KIND_UNION, KIND_ENUM, KIND_ENUM64, KIND_FWD))
+_COMPOSITES = frozenset((KIND_STRUCT, KIND_UNION))
 
 
 def _reloc_class(t: BtfType) -> str:
@@ -583,12 +584,137 @@ def _reloc_class(t: BtfType) -> str:
     return KIND_NAMES[t.kind]
 
 
-def _reloc_match(distilled: BtfType, full: BtfType) -> bool:
-    if distilled.kind == KIND_FWD:
-        return True  # the same class and name: any definition will do
-    if distilled.kind in (KIND_INT, KIND_FLOAT):
-        return full.kind == distilled.kind and full.size == distilled.size
-    return full.kind != KIND_FWD and full.size == distilled.size
+def _scalar_key(t: BtfType) -> tuple:
+    """What a distilled INT, FLOAT, ENUM or ENUM64 must share with its full-base match (libbpf's rule)."""
+    if t.kind == KIND_INT:
+        return ("int", t.name, t.size, t.int_encoding)
+    if t.kind == KIND_FLOAT:
+        return ("float", t.name, t.size)
+    return ("enum", t.name, t.size)
+
+
+def _prefer_int(candidate: BtfType) -> Tuple[bool, int]:
+    """Sort key: a full-width integer before a legacy bitfield integer of the same name, then the lowest id."""
+    return not (candidate.int_offset == 0 and candidate.int_bits == 8 * candidate.size), candidate.id
+
+
+class _RelocIndex:
+    """The full base's named types, indexed so that each distilled type is looked up with a few dict probes.
+
+    ``probes`` counts the dict lookups and candidate comparisons (the work is
+    one :meth:`add` per indexed type and one :meth:`find` per distilled type).
+    """
+
+    def __init__(self) -> None:
+        #: ``(class, name)`` -> the preferred definition (a FWD's match; :func:`_prefer_full` order).
+        self.by_class: Dict[Tuple[str, str], BtfType] = {}
+        #: name -> structs and unions with that name (libbpf counts them by name only).
+        self.composites: Dict[str, int] = {}
+        #: ``(class, name)`` -> the first struct or union with that class and name.
+        self.first_composite: Dict[Tuple[str, str], BtfType] = {}
+        #: ``(class, name, size)`` -> ``[first struct or union, how many share the key]``.
+        self.sized: Dict[Tuple[str, str, int], List] = {}
+        #: :func:`_scalar_key` -> the preferred INT, FLOAT, ENUM or ENUM64.
+        self.scalars: Dict[tuple, BtfType] = {}
+        self.probes = 0
+
+    def add(self, t: BtfType) -> None:
+        self.probes += 1
+        cls = _reloc_class(t)
+        key = (cls, t.name)
+        best = self.by_class.get(key)
+        if best is None or _prefer_full(t) < _prefer_full(best):
+            self.by_class[key] = t
+        if t.kind in _COMPOSITES:
+            self.composites[t.name] = self.composites.get(t.name, 0) + 1
+            self.first_composite.setdefault(key, t)
+            entry = self.sized.setdefault((cls, t.name, t.size), [t, 0])
+            entry[1] += 1
+        elif t.kind != KIND_FWD:
+            scalar = _scalar_key(t)
+            current = self.scalars.get(scalar)
+            if current is None:
+                self.scalars[scalar] = t
+            elif t.kind == KIND_INT and _prefer_int(t) < _prefer_int(current):
+                self.scalars[scalar] = t
+            elif t.kind != KIND_INT and _prefer_full(t) < _prefer_full(current):
+                self.scalars[scalar] = t
+
+    def find(self, t: BtfType, embedded: bool) -> Optional[BtfType]:
+        """The full-base match of the distilled type ``t`` (``None``: none); raises :class:`ParseError` if ambiguous.
+
+        As libbpf: a FWD matches by class and name; an INT, FLOAT or enum by
+        name and size (an INT also by encoding); a struct or union by class and
+        name, and by size as well when the module holds it by value
+        (``embedded``) or the full base has more than one struct or union of
+        that name.  Several candidates of that size are refused.
+        """
+        self.probes += 1
+        cls = _reloc_class(t)
+        if t.kind == KIND_FWD:
+            return self.by_class.get((cls, t.name))
+        if t.kind not in _COMPOSITES:
+            return self.scalars.get(_scalar_key(t))
+        if not embedded and self.composites.get(t.name, 0) <= 1:
+            return self.first_composite.get((cls, t.name))
+        entry = self.sized.get((cls, t.name, t.size))
+        if entry is None:
+            return None
+        if entry[1] > 1:
+            raise ParseError(f"base does not match the distilled base: {t.kind_name.lower()} {t.name} "
+                             f"({t.size} bytes) has {entry[1]} candidates of that size in the base")
+        return entry[0]
+
+
+def _embedded_composites(split: Btf, poll: _Poller) -> Set[int]:
+    """Ids of the base structs and unions that the split blob's structs and unions hold by value.
+
+    As libbpf marks them: each member's type is followed through typedefs,
+    modifiers, type tags and arrays (a pointer ends the walk).  Every type id is
+    walked once (loops end the walk), so the work is linear in the blob.
+    """
+    reached: Dict[int, int] = {}
+    found: Set[int] = set()
+    for t in split.types:
+        poll.step()
+        if t.kind not in _COMPOSITES:
+            continue
+        for member in t.members:
+            poll.step()
+            target = _by_value(split, member.type_id, reached, poll)
+            if target:
+                found.add(target)
+    return found
+
+
+def _by_value(split: Btf, type_id: int, reached: Dict[int, int], poll: _Poller) -> int:
+    """The base struct or union that ``type_id`` names by value (0: none); every id walked is memoized."""
+    path: List[int] = []
+    on_path: Set[int] = set()
+    current = type_id
+    result = 0
+    while True:
+        known = reached.get(current)
+        if known is not None:
+            result = known
+            break
+        t = split.get(current)
+        if t is None or current in on_path:
+            break
+        poll.step()
+        path.append(current)
+        on_path.add(current)
+        if t.kind in _TRANSPARENT:
+            current = t.ref
+        elif t.kind == KIND_ARRAY:
+            current = t.array_elem
+        else:
+            if t.kind in _COMPOSITES and current < split.first_id:
+                result = current
+            break
+    for visited in path:
+        reached[visited] = result
+    return result
 
 
 def _type_refs(t: BtfType) -> Iterator[int]:
@@ -611,11 +737,15 @@ def _prefer_full(candidate: BtfType) -> Tuple[bool, bool, int]:
 def relocate(split: Btf, full: Btf, should_cancel: ShouldCancel = None) -> Btf:
     """``split`` (parsed on its distilled base) re-based onto ``full``, the complete BTF of the same kernel.
 
-    Every base type the split blob refers to is looked up in ``full`` by kind,
-    name and size (an INT or FLOAT by size, a FWD by struct or union), as
-    libbpf relocates a module's distilled base when it loads the module.  The
+    Every base type the split blob refers to is looked up in ``full`` with
+    libbpf's rule for relocating a module's distilled base when it loads the
+    module (see :meth:`_RelocIndex.find`): by kind and name, and by size for
+    integers, floats, enums and for the structs and unions that the module
+    holds by value or whose name the full base uses more than once.  Each
+    lookup is a few dict probes, so the work is linear in both blobs.  The
     split blob's own ids move to follow ``full``'s last id.  Raises
-    :class:`ParseError` when a referenced base type has no match.
+    :class:`ParseError` when a referenced base type has no match, or more than
+    one where the size decides.
     """
     if not isinstance(split, Btf) or not isinstance(full, Btf):
         raise TypeError("relocate needs parsed Btf objects")
@@ -630,13 +760,12 @@ def relocate(split: Btf, full: Btf, should_cancel: ShouldCancel = None) -> Btf:
     for t in split.types:
         poll.step()
         wanted.update(ref for ref in _type_refs(t) if 0 < ref < split.first_id)
-    index: Dict[Tuple[str, str], List[BtfType]] = {}
+    embedded = _embedded_composites(split, poll)
+    index = _RelocIndex()
     for t in full.types:
         poll.step()
         if t.name and t.kind in _RELOC_KINDS:
-            index.setdefault((_reloc_class(t), t.name), []).append(t)
-    for candidates in index.values():
-        candidates.sort(key=_prefer_full)
+            index.add(t)
     mapping: Dict[int, int] = {}
     missing: List[str] = []
     for type_id in sorted(wanted):
@@ -644,7 +773,7 @@ def relocate(split: Btf, full: Btf, should_cancel: ShouldCancel = None) -> Btf:
         t = split.base.get(type_id)
         found = None
         if t is not None and t.name and t.kind in _RELOC_KINDS:
-            found = next((c for c in index.get((_reloc_class(t), t.name), ()) if _reloc_match(t, c)), None)
+            found = index.find(t, type_id in embedded)
         if found is not None:
             mapping[type_id] = found.id
         elif t is None:

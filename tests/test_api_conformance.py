@@ -63,6 +63,7 @@ CLASS_METHODS = {
                            "named_type_reference", "enumeration", "mutable_copy", "immutable_copy"],
     ("types.py", "TypeBuilder"): ["immutable_copy", "mutable_copy"],
     ("types.py", "StructureBuilder"): ["create", "insert"],
+    ("types.py", "EnumerationBuilder"): ["append"],
     ("types.py", "FunctionParameter"): ["__init__"],
 }
 CLASS_ATTRIBUTES = {
@@ -292,7 +293,7 @@ TYPE_ATTRIBUTES = {
     "Type": ["type_class", "width", "const", "volatile"], "PointerType": ["target"],
     "ArrayType": ["element_type", "count"], "FunctionType": ["return_value", "parameters", "has_variable_arguments"],
     "NamedTypeReferenceType": ["name", "named_type_class"], "StructureType": ["members"],
-    "EnumerationType": ["members"],
+    "EnumerationType": ["members", "mutable_copy"],
 }
 
 
