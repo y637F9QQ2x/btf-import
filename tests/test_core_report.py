@@ -90,6 +90,25 @@ def test_many_warnings_renames_and_skips_are_cut():
     assert f"  and {len(plan.warnings) - R.MAX_WARNINGS_SHOWN} more" in plain
 
 
+def test_plaintext_report_says_how_many_renames_skips_and_unmapped_variables_are_not_listed(corpus_plan):
+    btf, plan = corpus_plan
+    plan = dataclasses.replace(plan, warnings=(),
+                               renamed=tuple(("struct", f"s{n}", f"s{n}__btf") for n in range(R.MAX_LISTED + 7)),
+                               skipped=tuple(("type", f"k{n}", "odd size") for n in range(R.MAX_LISTED + 5)))
+    many = [VarDecl(f"v{n}", ".data..percpu", n * 8, 8, Int(8, False), 1) for n in range(R.MAX_PERCPU_ROWS + 11)]
+    plain = R.plaintext_report("t", "s", btf, plan, R.ApplyCounts(unmapped=many))
+    renamed = plain.split("\nRenamed:\n", 1)[1].split("\n\n", 1)[0]
+    skipped = plain.split("\nSkipped:\n", 1)[1].split("\n\n", 1)[0]
+    unmapped = plain.split("\nVariables not mapped:\n", 1)[1].split("\n\n", 1)[0].rstrip("\n")
+    assert renamed.endswith(f"  and {len(plan.renamed) - R.MAX_LISTED} more")
+    assert skipped.endswith(f"  and {len(plan.skipped) - R.MAX_LISTED} more")
+    assert unmapped.endswith("  and 11 more")
+    exact = R.plaintext_report("t", "s", btf, dataclasses.replace(plan, renamed=plan.renamed[:R.MAX_LISTED],
+                                                                  skipped=plan.skipped[:R.MAX_LISTED]),
+                               R.ApplyCounts(unmapped=many[:R.MAX_PERCPU_ROWS]))
+    assert " more\n" not in exact  # a list that is shown in full has no remainder line
+
+
 def test_hostile_names_cannot_break_the_report():
     b = BtfBuilder()
     i = b.int_("int", 4, SIGNED)

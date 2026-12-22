@@ -322,13 +322,19 @@ def plaintext_report(title: str, source: str, btf: Btf, plan: ImportPlan,
     if plan.renamed:
         out += ["", "Renamed:"] + [f"  {kind} {plain(old)} -> {plain(new)}" for kind, old, new in
                                    plan.renamed[:MAX_LISTED]]
+        if len(plan.renamed) > MAX_LISTED:
+            out.append(f"  and {len(plan.renamed) - MAX_LISTED} more")
     if plan.skipped:
         out += ["", "Skipped:"] + [f"  {what} {plain(name)}: {plain(why)}" for what, name, why in
                                    plan.skipped[:MAX_LISTED]]
+        if len(plan.skipped) > MAX_LISTED:
+            out.append(f"  and {len(plan.skipped) - MAX_LISTED} more")
     rows = _percpu(counts)
     if rows:
         out += ["", "Variables not mapped:"]
         out += [f"  {plain(v.section)} {_offset(v)} {plain(v.name)} : {plain(describe(v.type))}" for v in rows]
+        if len(counts.unmapped) > len(rows):
+            out.append(f"  and {len(counts.unmapped) - len(rows)} more")
     if plan.warnings:
         out += ["", "Warnings:"] + [f"  {plain(w)}" for w in plan.warnings[:MAX_WARNINGS_SHOWN]]
         if len(plan.warnings) > MAX_WARNINGS_SHOWN:

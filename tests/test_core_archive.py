@@ -260,3 +260,80 @@ def test_payloads_per_input_are_capped(monkeypatch):
     monkeypatch.setattr(archive, "MAX_PAYLOADS", 2)
     found = archive.unpack(tar_bytes([(f"{n}.btf", BTF) for n in range(5)]), LIMIT)
     assert [name for name, _data in found] == ["0.btf", "1.btf"]
+
+
+def test_the_payload_cap_is_noted_and_never_drops_a_btf_member_for_another(monkeypatch):
+    monkeypatch.setattr(archive, "MAX_PAYLOADS", 2)
+    notes = []
+    found = archive.unpack(tar_bytes([(f"{n}.btf", BTF) for n in range(5)]), LIMIT, notes=notes)
+    assert [name for name, _data in found] == ["0.btf", "1.btf"]
+    assert notes == ["at least 3 archive members were not read: only the first 2 BTF or ELF payloads of an input "
+                     "are considered"]
+    members = [("vmlinux", elf_file([(".BTF", BTF)])), ("raw", BTF), ("late.btf", BTF), ("later.btf.xz", xz_bytes(BTF))]
+    notes = []
+    found = archive.unpack(tar_bytes(members), LIMIT, notes=notes)
+    assert sorted(name for name, _data in found) == ["late.btf", "later.btf"]
+    assert notes and notes[0].startswith("at least 2 archive members were not read")
+    notes = []
+    assert len(archive.unpack(tar_bytes([("a.btf", BTF), ("b.btf", BTF)]), LIMIT, notes=notes)) == 2
+    assert notes == []  # exactly at the cap, nothing is left unread
+
+
+def test_later_streams_that_are_ignored_are_noted(monkeypatch):
+    first = xz_bytes(BTF)
+    for tail, why in ((b"\xfd7zXZ\x00" + bytes(40), "corrupt xz data"), (xz_bytes(BTF)[:-12], "it is cut short")):
+        notes = []
+        assert archive.decompress_xz(first + tail, LIMIT, notes=notes) == BTF
+        assert len(notes) == 1 and notes[0].startswith(f"xz stream 2 at offset {len(first):#x} was ignored")
+        assert why in notes[0]
+    assert archive.decompress_xz(first + b"trailing junk", LIMIT, notes=(none := [])) == BTF and none == []
+    big_dictionary = lzma_bytes(b"second", preset=9)  # a 64 MiB dictionary
+    small = lzma_bytes(BTF, preset=0)
+    monkeypatch.setattr(archive, "XZ_MEMLIMIT", 16 << 20)
+    notes = []
+    assert archive.decompress_xz(small + big_dictionary, LIMIT, notes=notes) == BTF
+    assert "needs more than 16 MiB of memory" in notes[0] and "corrupt" not in notes[0]
+    monkeypatch.undo()
+    head = gzip_bytes(BTF)
+    for tail, why in ((b"\x1f\x8b\x08\x00" + bytes(40), "corrupt gzip data"), (gzip_bytes(BTF)[:-12], "cut short")):
+        notes = []
+        assert archive.decompress_gzip(head + tail, LIMIT, notes=notes) == BTF
+        assert len(notes) == 1 and notes[0].startswith(f"gzip member 2 at offset {len(head):#x} was ignored")
+        assert why in notes[0]
+    assert archive.decompress_xz(first + first[:-12], LIMIT) == BTF  # without a notes list nothing changes
+    notes = []
+    assert archive.unpack(xz_bytes(tar_bytes([("a.btf", BTF)])) + first[:-12], LIMIT, notes=notes)[0][0] == "a.btf"
+    assert len(notes) == 1 and "xz stream 2" in notes[0]
+    with pytest.raises(ParseError, match="no BTF or ELF data inside the xz container; xz stream 2 at offset"):
+        archive.unpack(xz_bytes(b"plain text") + first[:-12], LIMIT)
+
+
+def test_a_stuck_later_gzip_member_is_noted(monkeypatch):
+    head = gzip_bytes(BTF)
+
+    class Stuck:
+        eof = False
+        unused_data = b""
+        unconsumed_tail = b""
+        calls = 0
+
+        def decompress(self, data, max_length):
+            self.unconsumed_tail = data
+            return b""
+
+    real = archive.zlib.decompressobj
+    made = []
+
+    def factory(wbits):
+        made.append(wbits)
+        return real(wbits) if len(made) == 1 else Stuck()
+
+    monkeypatch.setattr(archive.zlib, "decompressobj", factory)
+    notes = []
+    assert archive.decompress_gzip(head + gzip_bytes(b"x"), LIMIT, notes=notes) == BTF
+    assert len(notes) == 1 and "gzip member 2" in notes[0] and "makes no progress" in notes[0]
+
+
+def lzma_bytes(data: bytes, *, preset: int) -> bytes:
+    import lzma
+    return lzma.compress(data, format=lzma.FORMAT_XZ, preset=preset)

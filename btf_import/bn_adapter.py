@@ -199,6 +199,8 @@ def _search(bv, notes: List[str], cancelled: Cancelled, progress: Progress) -> O
         if carver.limited:
             break
     notes.extend(carver.warnings)
+    for warning in carver.warnings:
+        log("warn", plain(warning))
     best = choose(carver.candidates)
     if best is None:
         if carver.candidates:
@@ -256,6 +258,8 @@ def read_file_btf(path: str, limit: int = MAX_DECOMPRESSED, cancelled: Cancelled
     except MemoryError:
         raise LimitError(f"not enough memory to read {name}") from None
     found = locate.from_bytes(data, limit, cancelled)
+    for warning in found.warnings:
+        log("warn", plain(f"{name}: {warning}"))
     return dataclasses.replace(found, origin=f"{name}: {found.origin}")
 
 
@@ -836,8 +840,11 @@ class _Applier:
         total = len(self.plan.externs)
         for index, decl in enumerate(self.plan.externs):
             self.poll(index, f"Typing imported functions ({index}/{total})", 1 + _elements(decl))
-            for symbol, address in _import_symbols(self.bv, decl.name):
+            for symbol, address, function in _import_symbols(self.bv, decl.name):
                 self.counts.externs_found += 1
+                if function is not None:
+                    self._type_import_stub(decl, function, address)
+                    continue
                 try:
                     existing = self.bv.get_data_var_at(address)
                     if not self.options.replace_existing and self.keep_variable(existing, address):
@@ -857,6 +864,24 @@ class _Applier:
                     self.counts.externs_failed += 1
                     self.errors.add(f"could not type the import {plain(decl.name)} at {address:#x}: {exc}")
 
+    def _type_import_stub(self, decl: FuncDecl, function: Any, address: int) -> None:
+        """An imported function's code (a PLT stub) gets the prototype as its function type, not a data variable."""
+        if not self.options.replace_existing and self.keep_function(function, address):
+            self.counts.externs_kept += 1
+            self.released.add(("function", address))
+            return
+        try:
+            func_type = self.factory.prototype(decl, function.calling_convention)
+            function.set_user_type(func_type)
+        except AnalysisCancelled:
+            raise
+        except Exception as exc:
+            self.counts.externs_failed += 1
+            self.errors.add(f"could not type the import {plain(decl.name)} at {address:#x}: {exc}")
+            return
+        self.counts.externs_typed += 1
+        self.functions[address] = proto_fingerprint(func_type, self.cancelled)
+
     def owned_after(self) -> Tuple[Dict[str, int], Dict[int, int], Dict[int, int]]:
         """This run's items plus the earlier run's items that were neither replaced nor given up."""
         types = {k: v for k, v in self.owned.types.items() if k not in self.released}
@@ -868,16 +893,32 @@ class _Applier:
         return types, functions, variables
 
 
-def _import_symbols(bv, name: str) -> List[Tuple[Any, int]]:
-    """``(symbol, address)`` of the imported or external function symbols called ``name``."""
+def _import_symbols(bv, name: str) -> List[Tuple[Any, int, Any]]:
+    """``(symbol, address, function)`` of the imported or external function symbols called ``name``.
+
+    An ``ImportedFunctionSymbol`` names code (a PLT stub): it comes with the
+    function that starts there, and without one it is left out (its code is
+    never covered by a data variable).  The other kinds name data slots and
+    come with ``None``.
+    """
     kinds = {getattr(bn.SymbolType, kind) for kind in _IMPORT_SYMBOLS}
+    stub = bn.SymbolType.ImportedFunctionSymbol
     found = []
     seen: Set[int] = set()
     for symbol in bv.get_symbols_by_name(name) or []:
         address = int(symbol.address)
-        if symbol.type in kinds and address not in seen:
-            seen.add(address)
-            found.append((symbol, address))
+        if symbol.type not in kinds or address in seen:
+            continue
+        function = None
+        if symbol.type == stub:
+            try:
+                function = bv.get_function_at(address)
+            except Exception:  # a view that cannot say: the stub is left alone
+                function = None
+            if function is None:
+                continue
+        seen.add(address)
+        found.append((symbol, address, function))
     return found
 
 

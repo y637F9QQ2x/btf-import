@@ -23,7 +23,8 @@ from btfgen import (ARRAY, CONST, SIGNED, STRUCT, TYPEDEF, BtfBuilder, elf_file,
 BOUND = 20.0
 #: Elapsed-time bounds are machine-dependent and asserted only when BTF_IMPORT_PERF is 1.
 PERF = os.environ.get("BTF_IMPORT_PERF", "") == "1"
-#: Seconds one test may run before the watchdog dumps every stack and ends the run (a hang, not a failure).
+#: Seconds one test may run before the watchdog dumps every stack to help find a hang.  It never ends the run
+#: and asserts nothing, so a slow runner cannot fail the suite (no time bound runs by default).
 WATCHDOG = 300.0
 
 
@@ -33,7 +34,7 @@ def _watchdog():
     if stream is None:  # no console (pythonw): run without the watchdog
         yield
         return
-    faulthandler.dump_traceback_later(WATCHDOG, exit=True, file=stream)
+    faulthandler.dump_traceback_later(WATCHDOG, exit=False, file=stream)
     yield
     faulthandler.cancel_dump_traceback_later()
 

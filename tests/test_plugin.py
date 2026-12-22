@@ -397,3 +397,39 @@ def test_a_cancel_pressed_after_planning_stops_before_the_view_is_used(monkeypat
     task = plugin.import_from_view(view) if apply else plugin.show_report_command(view)
     assert not task.completed and not bn.REPORTS and view.user_types == {} and view.mutations == []
     assert any("cancelled while planning the import" in t for _l, t, _g in bn.LOG)
+
+
+def test_what_reading_an_archive_left_out_is_logged_as_a_warning_and_reported(tmp_path):
+    no_btf = elf_file([(".text", b"\x90")])
+    path = tmp_path / "kernel.tar.xz"
+    path.write_bytes(xz_bytes(tar_bytes([("vmlinux.btf", KERNEL.data), ("broken", no_btf)])) + xz_bytes(b"x")[:-12])
+    bn.queue_response("get_open_filename_input", str(path))
+    task = plugin.import_from_file(elf_view(b"\x00not BTF"))
+    assert task.completed
+    warned = [t for level, t, _g in bn.LOG if level == "warn"]
+    assert any(t.startswith("kernel.tar.xz: xz stream 2 at offset") for t in warned)
+    assert "kernel.tar.xz: xz member broken: the ELF file has no .BTF section (not used)" in warned
+    _view, _title, markdown, plaintext = bn.REPORTS[-1][:4]
+    for text in (markdown, plaintext):
+        assert "xz stream 2 at offset" in text and "has no .BTF section (not used)" in text
+    set_string("baseFile", str(path))
+    module = plugin.import_from_view(module_view())
+    assert module.completed
+    assert "Base: xz member broken: the ELF file has no .BTF section (not used)" in bn.REPORTS[-1][2]
+    distilled = plugin.import_from_view(module_view(base=KERNEL.data))
+    assert distilled.completed
+    assert "Base file: xz member broken: the ELF file has no .BTF section (not used)" in bn.REPORTS[-1][2]
+
+
+def test_a_blob_skipped_by_a_limit_while_searching_is_logged_as_a_warning(monkeypatch):
+    from btf_import.core import btf as btf_reader
+    small = BtfBuilder()
+    small.int_("int", 4)
+    image = bytes(0x100) + small.build() + bytes(0x100) + KERNEL.data + bytes(0x100)
+    view = raw_view(image)
+    view.view_type = "Mapped"
+    monkeypatch.setattr(btf_reader, "MAX_TYPES", 3)
+    task = plugin.import_from_view(view)
+    assert task.completed
+    assert any(level == "warn" and "skipped: more than 3 BTF types" in t for level, t, _g in bn.LOG)
+    assert "skipped: more than 3 BTF types" in bn.REPORTS[-1][2]

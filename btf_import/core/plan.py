@@ -321,9 +321,9 @@ class _Warnings:
     def add(self, text: str) -> None:
         if text in self.seen:
             return
+        self.seen.add(text)  # a repeat is counted once, listed or not
         if len(self.items) < MAX_WARNINGS:
             self.items.append(text)
-            self.seen.add(text)
         else:
             self.dropped += 1
 
@@ -1130,8 +1130,13 @@ def _break_typedef_loops(defs: List[Tuple[str, Definition]], warn: _Warnings,
     void).  Each typedef is walked once, its state remembered, and ``tick`` is
     called once per typedef walked.
     """
-    targets = {name: d.target.name for name, d in defs
-               if isinstance(d, TypedefDef) and isinstance(d.target, Named) and d.target.cls == "typedef"}
+    targets: Dict[str, str] = {}
+    for name, d in defs:
+        target = d.target if isinstance(d, TypedefDef) else None
+        while isinstance(target, Qual):  # ``typedef const B A`` still names B
+            target = target.inner
+        if isinstance(target, Named) and target.cls == "typedef":
+            targets[name] = target.name
     state: Dict[str, int] = {}  # name -> a state above, or how many typedefs follow it in its chain
     for start in targets:
         if start in state:

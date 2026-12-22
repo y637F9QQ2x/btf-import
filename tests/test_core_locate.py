@@ -150,6 +150,47 @@ def test_from_bytes_reports_unusable_archives():
         locate.from_bytes(junk)
 
 
+def test_from_bytes_keeps_every_problem_and_note_of_an_archive_it_could_use(monkeypatch):
+    no_btf = elf_file([(".text", b"\x90")])
+    archive_data = tar_bytes([("vmlinux.btf", KERNEL.data), ("broken", no_btf), ("also_broken", no_btf)])
+    found = locate.from_bytes(archive_data)
+    assert found.main == KERNEL.data and found.candidates == ()
+    assert found.warnings == ("tar member broken: the ELF file has no .BTF section (not used)",
+                              "tar member also_broken: the ELF file has no .BTF section (not used)")
+    assert locate.from_bytes(tar_bytes([("a.btf", KERNEL.data)])).warnings == ()
+    many = tar_bytes([(f"m{n}", no_btf) for n in range(6)])
+    with pytest.raises(ParseError, match="; and 2 more$"):
+        locate.from_bytes(many)
+    joined = xz_bytes(tar_bytes([("a.btf", KERNEL.data)])) + xz_bytes(b"x")[:-12]
+    assert any(w.startswith("xz stream 2 at offset") for w in locate.from_bytes(joined).warnings)
+    monkeypatch.setattr(locate, "unpack", lambda raw, budget, notes: notes.extend(f"n{i}" for i in range(6)) or [])
+    with pytest.raises(ParseError, match="no usable BTF in the archive; n0; n1; n2; n3; and 2 more notes$"):
+        locate.from_bytes(many)
+    monkeypatch.undo()
+    from btf_import.core import archive
+    monkeypatch.setattr(archive, "MAX_PAYLOADS", 1)
+    capped = locate.from_bytes(tar_bytes([("x", KERNEL.data), ("vmlinux.btf", KERNEL.data), ("y", KERNEL.data)]))
+    assert capped.origin == "tar member vmlinux.btf" and capped.warnings[0].startswith("at least 2 archive members")
+
+
+def test_a_blob_over_a_limit_is_skipped_with_a_warning(monkeypatch):
+    from btf_import.core import btf as btf_reader
+    image = memory_image([(0x1000, small_blob()), (0x3000, KERNEL.data)], 0x8000)
+    monkeypatch.setattr(btf_reader, "MAX_TYPES", 3)
+    carver = carve(image)
+    assert [c.address for c in carver.candidates] == [0x11000]
+    assert len(carver.warnings) == 1 and carver.warnings[0].startswith("BTF at 0x13000 skipped: more than 3 BTF types")
+    assert not carver.limited
+    said = []
+    data = KERNEL.data
+    assert locate.validate(lambda a, n: data[a:a + n], 0, len(data), None, said) is None
+    assert len(said) == 1 and said[0].startswith("BTF at 0x0 skipped:")
+    assert locate.validate(lambda a, n: data[a:a + n], 0, len(data)) is None  # without a list nothing is said
+    broken = bytearray(data)
+    broken[24:28] = b"\xff\xff\xff\xff"  # a corrupt blob (not a capped one) is dropped without a warning
+    assert locate.validate(lambda a, n: bytes(broken[a:a + n]), 0, len(broken), None, said) is None and len(said) == 1
+
+
 def test_needs_base_and_load():
     assert locate.needs_base(locate.BtfInput(MODULE.data, None, "m"))
     assert not locate.needs_base(locate.BtfInput(MODULE.data, KERNEL.data, "m"))

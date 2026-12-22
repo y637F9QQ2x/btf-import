@@ -257,6 +257,7 @@ class ImportTask(_Task):
                 notes.append(f"Base file: {exc}; the distilled base is used as it is")
                 return None
             notes.append(f"Base file: {full.origin}")
+            notes += [f"Base file: {warning}" for warning in full.warnings]
             return full.main
         if not locate.needs_base(inp, self._cancelled):
             return None
@@ -272,6 +273,7 @@ class ImportTask(_Task):
                 raise AnalysisCancelled("no base BTF was chosen")
         base = adapter.read_file_btf(str(path), cancelled=self._cancelled)
         notes.append(f"Base: {base.origin}")
+        notes += [f"Base: {warning}" for warning in base.warnings]
         return base.main
 
     def _run(self) -> None:
@@ -283,6 +285,7 @@ class ImportTask(_Task):
             inp, found_notes = adapter.read_view_btf(self.bv, search=self.options.search_view,
                                                      cancelled=self._cancelled, progress=self._progress)
             notes += found_notes
+        notes += list(inp.warnings)
         notes += [f"Also found: {c.label}" for c in inp.candidates[:16]]
         base = self._base(inp, notes)
         self._progress("Parsing BTF")

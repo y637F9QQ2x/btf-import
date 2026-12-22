@@ -124,11 +124,18 @@ def _view(data: Data) -> memoryview:
     return memoryview(data).cast("B") if isinstance(data, memoryview) else memoryview(data)
 
 
-def decompress_xz(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = None) -> bytes:
+def _ignored(notes: Optional[List[str]], what: str, number: int, offset: int, why: str) -> None:
+    if notes is not None:
+        notes.append(f"{what} {number} at offset {offset:#x} was ignored with its partial output: {why}")
+
+
+def decompress_xz(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = None,
+                  notes: Optional[List[str]] = None) -> bytes:
     """Decompress every xz stream of ``data`` (trailing bytes that start no stream are ignored).
 
-    A stream after the first that is corrupt or cut short is ignored with its
-    partial output, as trailing junk is; the first one must be complete.
+    A stream after the first that is corrupt, cut short or over the decoder's
+    memory limit is ignored with its partial output, as trailing junk is, and
+    ``notes`` (when given) says so; the first one must be complete.
     """
     lzma = _lzma()
     budget = _budget(limit, should_cancel)
@@ -163,9 +170,13 @@ def decompress_xz(data: Data, limit: Union[int, Budget], should_cancel: ShouldCa
                 budget.take(len(piece), message)
         except (lzma.LZMAError, EOFError) as exc:
             budget.give_back(produced)
-            if streams:
-                break  # junk after a complete stream, as lzma.decompress treats it
-            if "memory usage limit" in str(exc).lower():
+            over_memory = "memory usage limit" in str(exc).lower()
+            if streams:  # junk after a complete stream, as lzma.decompress treats it
+                why = (f"it needs more than {XZ_MEMLIMIT >> 20} MiB of memory to decompress" if over_memory
+                       else f"corrupt xz data ({exc})")
+                _ignored(notes, "xz stream", streams + 1, pos, why)
+                break
+            if over_memory:
                 raise LimitError(f"the xz data needs more than {XZ_MEMLIMIT >> 20} MiB of memory to decompress",
                                  fed_end) from None
             raise ParseError(f"corrupt xz data: {exc}", fed_end) from None
@@ -173,8 +184,9 @@ def decompress_xz(data: Data, limit: Union[int, Budget], should_cancel: ShouldCa
             raise LimitError("not enough memory to decompress the xz data") from None
         if not decompressor.eof:
             budget.give_back(produced)
-            if streams:
-                break  # a cut-short stream after a complete one is ignored like a corrupt one
+            if streams:  # a cut-short stream after a complete one is ignored like a corrupt one
+                _ignored(notes, "xz stream", streams + 1, pos, "it is cut short")
+                break
             raise ParseError("truncated xz stream", fed_end)
         result.extend(pieces)
         pos = _skip_zeros(view, fed_end - len(decompressor.unused_data))
@@ -183,11 +195,12 @@ def decompress_xz(data: Data, limit: Union[int, Budget], should_cancel: ShouldCa
     return b"".join(result)
 
 
-def decompress_gzip(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = None) -> bytes:
+def decompress_gzip(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = None,
+                    notes: Optional[List[str]] = None) -> bytes:
     """Decompress every gzip member of ``data`` (trailing bytes that start no member are ignored).
 
     A member after the first that is corrupt or cut short is ignored with its
-    partial output; the first one must be complete.
+    partial output, and ``notes`` (when given) says so; the first one must be complete.
     """
     budget = _budget(limit, should_cancel)
     message = f"gzip data decompresses to more than {budget.limit} bytes"
@@ -222,15 +235,17 @@ def decompress_gzip(data: Data, limit: Union[int, Budget], should_cancel: Should
                     break
         except zlib.error as exc:
             budget.give_back(produced)
-            if members:
-                break  # junk after a complete member
+            if members:  # junk after a complete member
+                _ignored(notes, "gzip member", members + 1, pos, f"corrupt gzip data ({exc})")
+                break
             raise ParseError(f"corrupt gzip data: {exc}", fed_end) from None
         except MemoryError:
             raise LimitError("not enough memory to decompress the gzip data") from None
         if not inflater.eof:
             budget.give_back(produced)
-            if members:
-                break  # a cut-short or stuck member after a complete one is ignored like a corrupt one
+            if members:  # a cut-short or stuck member after a complete one is ignored like a corrupt one
+                _ignored(notes, "gzip member", members + 1, pos, "it makes no progress" if stuck else "it is cut short")
+                break
             if stuck:
                 raise ParseError("the gzip stream makes no progress", fed_end)
             raise ParseError("truncated gzip stream", fed_end)
@@ -352,7 +367,13 @@ def _strip_suffix(name: str, suffixes: Tuple[str, ...]) -> str:
     return name
 
 
-def _unpack(data: Data, name: str, budget: Budget, depth: int, out: List[Tuple[str, bytes]]) -> None:
+def _btf_named(name: str) -> bool:
+    """Whether ``name`` is a ``*.btf`` file, also once a compression suffix is stripped."""
+    return _strip_suffix(name, (".xz", ".gz")).lower().endswith(".btf")
+
+
+def _unpack(data: Data, name: str, budget: Budget, depth: int, out: List[Tuple[str, bytes]],
+            notes: List[str]) -> None:
     kind = container_kind(data)
     if kind in ("btf", "elf"):
         out.append((name, bytes(data)))
@@ -360,24 +381,33 @@ def _unpack(data: Data, name: str, budget: Budget, depth: int, out: List[Tuple[s
     if kind == "unknown" or depth >= MAX_NESTING:
         return
     if kind == "xz":
-        _unpack(decompress_xz(data, budget), _strip_suffix(name, (".xz", ".txz")), budget, depth + 1, out)
+        _unpack(decompress_xz(data, budget, notes=notes), _strip_suffix(name, (".xz", ".txz")), budget, depth + 1,
+                out, notes)
     elif kind == "gzip":
-        _unpack(decompress_gzip(data, budget), _strip_suffix(name, (".gz", ".tgz")), budget, depth + 1, out)
+        _unpack(decompress_gzip(data, budget, notes=notes), _strip_suffix(name, (".gz", ".tgz")), budget,
+                depth + 1, out, notes)
     else:
-        for member, contents in tar_members(data, budget):
+        # *.btf members first, so the payload cap never drops one of them for another member (a stable sort).
+        members = sorted(tar_members(data, budget), key=lambda item: not _btf_named(item[0]))
+        for index, (member, contents) in enumerate(members):
             if len(out) >= MAX_PAYLOADS:
+                notes.append(f"at least {len(members) - index} archive members were not read: only the first "
+                             f"{MAX_PAYLOADS} BTF or ELF payloads of an input are considered")
                 break
-            _unpack(contents, member, budget, depth + 1, out)
+            _unpack(contents, member, budget, depth + 1, out, notes)
 
 
-def unpack(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = None) -> List[Tuple[str, bytes]]:
+def unpack(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = None,
+           notes: Optional[List[str]] = None) -> List[Tuple[str, bytes]]:
     """``(name, payload)`` of every raw BTF blob and ELF file inside ``data`` (at most two container levels).
 
     ``*.btf`` names come first, then larger payloads.  Everything every level
     produces counts towards ``limit`` (one budget for the whole input), at
-    most :data:`MAX_PAYLOADS` payloads are collected, and running out of memory
-    is a :class:`LimitError`.  Raises :class:`ParseError` when nothing usable
-    is inside.
+    most :data:`MAX_PAYLOADS` payloads are collected (``*.btf`` members of a
+    tar archive before the others), and running out of memory is a
+    :class:`LimitError`.  ``notes`` (when given) receives a line for every
+    later stream that was ignored and for members the payload cap left unread.
+    Raises :class:`ParseError` when nothing usable is inside.
     """
     budget = _budget(limit, should_cancel)
     raw = bytes(data)
@@ -385,10 +415,12 @@ def unpack(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = 
     if kind == "unknown":
         raise ParseError("not BTF, ELF, xz, gzip or tar data")
     found: List[Tuple[str, bytes]] = []
+    said = notes if notes is not None else []
     try:
-        _unpack(raw, "", budget, 0, found)
+        _unpack(raw, "", budget, 0, found, said)
     except MemoryError:
         raise LimitError("not enough memory to unpack the input") from None
     if not found:
-        raise ParseError(f"no BTF or ELF data inside the {kind} container")
+        more = f"; and {len(said) - 4} more" if len(said) > 4 else ""
+        raise ParseError(f"no BTF or ELF data inside the {kind} container" + "".join(f"; {n}" for n in said[:4]) + more)
     return sorted(found, key=lambda item: (not item[0].lower().endswith(".btf"), -len(item[1])))

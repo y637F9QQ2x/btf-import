@@ -57,6 +57,8 @@ class BtfInput:
     address: Optional[int] = None
     #: Other blobs the search found (listed in the report, not imported).
     candidates: Tuple[Candidate, ...] = ()
+    #: What was left out while reading the input (ignored streams, unread or unusable members), for the log and report.
+    warnings: Tuple[str, ...] = ()
 
 
 def scan_window(window: Data, window_addr: int) -> Tuple[int, ...]:
@@ -85,8 +87,13 @@ def _probe(read_at: ReadAt, address: int, region_end: int):
     return header
 
 
-def validate(read_at: ReadAt, address: int, region_end: int, should_cancel: ShouldCancel = None) -> Optional[Candidate]:
-    """The blob at ``address`` if its header is valid, it fits before ``region_end`` and it parses; else ``None``."""
+def validate(read_at: ReadAt, address: int, region_end: int, should_cancel: ShouldCancel = None,
+             warnings: Optional[List[str]] = None) -> Optional[Candidate]:
+    """The blob at ``address`` if its header is valid, it fits before ``region_end`` and it parses; else ``None``.
+
+    A blob that is skipped only because it is over a limit (too many types or
+    members) is still ``None``, and ``warnings`` (when given) says so.
+    """
     header = _probe(read_at, address, region_end)
     if header is None:
         return None
@@ -99,6 +106,10 @@ def validate(read_at: ReadAt, address: int, region_end: int, should_cancel: Shou
             btf_reader.parse_header(data, split=False)  # a standalone blob's strings start with NUL
     except AnalysisCancelled:
         raise
+    except LimitError as exc:
+        if warnings is not None:
+            warnings.append(f"BTF at {address:#x} skipped: {exc}")
+        return None
     except ParseError:
         return None
     kind = "split BTF" if split else "BTF"
@@ -145,7 +156,7 @@ class Carver:
                             "and the best blob found so far is used")
                 return
             self.parses += 1
-            found = validate(self.read_at, address, region_end, self.should_cancel)
+            found = validate(self.read_at, address, region_end, self.should_cancel, self.warnings)
             if found is not None:
                 self.candidates.append(found)
 
@@ -210,7 +221,8 @@ def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = 
     budget = Budget(limit, should_cancel)
     usable: List[Tuple[Tuple[bool, bool, int], str, BtfInput, Candidate]] = []
     problems = []
-    for name, payload in unpack(raw, budget):
+    notes: List[str] = []
+    for name, payload in unpack(raw, budget, notes=notes):
         label = name or "(unnamed)"
         budget.poll("reading the archive")
         try:
@@ -228,11 +240,15 @@ def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = 
         candidate = Candidate(None, len(found.main), split, 0, label)
         usable.append(((not name.lower().endswith(".btf"), split, -len(found.main)), label, found, candidate))
     if not usable:
-        raise ParseError("no usable BTF in the archive" + (": " + "; ".join(problems[:4]) if problems else ""))
+        more = f"; and {len(problems) - 4} more" if len(problems) > 4 else ""
+        raise ParseError("no usable BTF in the archive" + (": " + "; ".join(problems[:4]) + more if problems else "")
+                         + "".join(f"; {note}" for note in notes[:4])
+                         + (f"; and {len(notes) - 4} more notes" if len(notes) > 4 else ""))
     usable.sort(key=lambda item: item[0])
     _key, _label, best, _candidate = usable[0]
     others = tuple(item[3] for item in usable[1:])
-    return BtfInput(best.main, best.base, best.origin, None, others)
+    warnings = tuple(notes) + tuple(f"{kind} member {problem} (not used)" for problem in problems)
+    return BtfInput(best.main, best.base, best.origin, None, others, warnings)
 
 
 def needs_base(inp: BtfInput, should_cancel: ShouldCancel = None) -> bool:

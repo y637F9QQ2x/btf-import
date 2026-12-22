@@ -578,6 +578,38 @@ def test_only_real_typedef_loops_are_voided():
     assert looped == ["c1", "c2", "c3", "self_t"] and into
 
 
+def test_a_typedef_loop_through_a_qualifier_is_voided():
+    b = BtfBuilder()
+    i = base_types(b)
+    first = b.next_id
+    b.typedef("qa", first + 1)  # qa -> const qb
+    b.const(first + 2)
+    b.typedef("qb", first)  # qb -> qa: a loop that passes through a const
+    b.typedef("cq", b.next_id + 1)  # a const typedef of a real type is not a loop
+    b.const(i["int"])
+    result = build(b)
+    d = defs(result)
+    assert d["qa"].target == P.Void() and d["qb"].target == P.Void()
+    assert d["cq"].target == P.Qual(P.Int(4, True), True, False)
+    assert sorted(w.split()[1] for w in result.warnings if "refers to itself" in w) == ["qa", "qb"]
+    defs_ = [("x", P.TypedefDef("x", P.Qual(P.Qual(P.Named("typedef", "y", 4, 4), True, False), False, True))),
+             ("y", P.TypedefDef("y", P.Named("typedef", "x", 4, 4)))]
+    out = dict(P._break_typedef_loops(defs_, P._Warnings()))
+    assert out["x"].target == P.Void() and out["y"].target == P.Void()
+
+
+def test_planner_warnings_past_the_cap_are_counted_once_each():
+    warn = P._Warnings()
+    for n in range(P.MAX_WARNINGS):
+        warn.add(f"w{n}")
+    for _repeat in range(5):
+        warn.add("over the cap")
+        warn.add("also over the cap")
+        warn.add("w0")
+    assert len(warn.items) == P.MAX_WARNINGS and warn.dropped == 2
+    assert warn.result()[-1] == "2 more warnings are not listed"
+
+
 def test_a_long_typedef_chain_is_walked_once_and_not_called_a_loop():
     count = 200000
     defs_ = [(f"t{n}", P.TypedefDef(f"t{n}", P.Named("typedef", f"t{n + 1}", 4, 4))) for n in range(count - 1)]

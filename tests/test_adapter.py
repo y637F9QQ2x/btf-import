@@ -672,6 +672,45 @@ def test_imported_kernel_functions_are_typed_at_their_symbols():
     assert adapter.extern_names(object()) == frozenset()
 
 
+def test_an_imported_function_stub_gets_a_function_type_not_a_data_variable():
+    view = elf_view(MODULE.data, functions=(("kvm_init", TEXT),), filename="/samples/kvm.ko")
+    stub = view.add_fake_function(TEXT + 0x100)
+    view.define_auto_symbol(bn.CoreSymbol(bn.SymbolType.ImportedFunctionSymbol, TEXT + 0x100, "_printk"))
+    view.define_auto_symbol(bn.CoreSymbol(bn.SymbolType.ImportedFunctionSymbol, 0x5200, "schedule_tail"))  # no code
+    names = adapter.extern_names(view)
+    assert {"_printk", "schedule_tail"} <= names
+    btf = locate.load(locate.BtfInput(MODULE.data, None, "m"), KERNEL.data)
+    plan = build_plan(btf, ptr_size_hint=8, split_only=True, extern_names=names)
+    assert {d.name for d in plan.externs} >= {"_printk", "schedule_tail"}
+    assert adapter.preview_counts(view, plan).externs_found == 1  # the stub without a function is left out
+    counts = adapter.apply_plan(view, plan)
+    assert (counts.externs_found, counts.externs_typed, counts.externs_kept) == (1, 1, 0)
+    assert view.get_data_var_at(TEXT + 0x100) is None and view.get_data_var_at(0x5200) is None
+    assert stub.has_user_type and ("function_type", TEXT + 0x100) in view.mutations
+    view.update_analysis_and_wait()
+    assert stub.type.type_class == TC.FunctionTypeClass and stub.type.varargs
+    again = adapter.apply_plan(view, plan)  # this run's own type is replaced, not kept
+    assert again.externs_typed == 1 and again.externs_kept == 0
+    other = elf_view(MODULE.data, functions=(("kvm_init", TEXT),), filename="/samples/kvm.ko")
+    user = other.add_fake_function(TEXT + 0x100)
+    other.define_auto_symbol(bn.CoreSymbol(bn.SymbolType.ImportedFunctionSymbol, TEXT + 0x100, "_printk"))
+    user.set_user_type(bn.Type.function(bn.Type.void(), []))  # typed by the user
+    kept = adapter.apply_plan(other, plan)
+    assert kept.externs_kept == 1 and kept.externs_typed == 0
+    user.set_type_hook = lambda type_obj: 1 / 0
+    failed = adapter.apply_plan(other, plan, adapter.ApplyOptions(replace_existing=True))
+    assert failed.externs_failed == 1 and other.get_data_var_at(TEXT + 0x100) is None
+
+    class Blind:
+        def get_symbols_by_name(self, name):
+            return [bn.CoreSymbol(bn.SymbolType.ImportedFunctionSymbol, 0x10, name)]
+
+        def get_function_at(self, address):
+            raise RuntimeError("no functions")
+
+    assert adapter._import_symbols(Blind(), "_printk") == []
+
+
 def test_symbol_queries_that_fail_find_nothing(monkeypatch):
     view = elf_view(KERNEL.data)
 

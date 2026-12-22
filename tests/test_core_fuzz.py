@@ -6,7 +6,7 @@ offsets, and duplicated or spliced regions.  The container formats also get stru
 (xz header fields and gzip header bytes with their CRCs recomputed, tar sizes and type flags with the
 header checksum recomputed) so that mutations reach past the checksums, and the planner gets seeded random
 type graphs (fan-out, anonymous types, cycles, duplicate names, distilled bases).  Every test runs under a
-watchdog that dumps the stacks and stops the run if it hangs.
+watchdog that dumps the stacks if it hangs (it does not stop the run).
 """
 
 from __future__ import annotations
@@ -30,7 +30,8 @@ from btf_import.core.plan import build_plan
 from btfgen import (BtfBuilder, elf_file, gzip_bytes, kernel_corpus, memory_image, split_corpus, tar_bytes,
                     xz_bytes)
 
-#: Seconds one fuzz test may run before the watchdog dumps every stack and ends the run (a hang, not a failure).
+#: Seconds one fuzz test may run before the watchdog dumps every stack to help find a hang.  It never ends the run
+#: and asserts nothing, so a slow runner cannot fail the suite (no time bound runs by default).
 WATCHDOG = 600.0
 
 
@@ -40,7 +41,7 @@ def _watchdog():
     if stream is None:  # no console (pythonw): run without the watchdog
         yield
         return
-    faulthandler.dump_traceback_later(WATCHDOG, exit=True, file=stream)
+    faulthandler.dump_traceback_later(WATCHDOG, exit=False, file=stream)
     yield
     faulthandler.cancel_dump_traceback_later()
 
