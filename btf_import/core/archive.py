@@ -9,25 +9,34 @@ running out of memory becomes :class:`~.errors.LimitError`, and the tar reader
 is written here (512-byte blocks, strict sizes, a member cap) instead of using
 ``tarfile``, so a hostile archive cannot make it read past its data, allocate
 without bound or loop.  ``lzma`` is imported only when xz data is met, so a
-Python built without it still reads everything else.
+Python built without it still reads everything else.  zstd data (a ``.ko.zst``
+module) is recognised by its frame magic and refused with a message that says
+how to decompress it, since the standard library of Python 3.10 to 3.13 has no
+zstd decoder.
 """
 
 from __future__ import annotations
 
 import zlib
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 from .elf import ELF_MAGIC
 from .errors import AnalysisCancelled, LimitError, ParseError
 from .model import MAX_TAR_MEMBERS
 
-__all__ = ["Budget", "container_kind", "decompress_gzip", "decompress_xz", "tar_members", "unpack"]
+__all__ = ["ZSTD_UNSUPPORTED", "Budget", "container_kind", "decompress_gzip", "decompress_xz",
+           "decompressed_streams", "nothing_inside", "tar_members", "unpack"]
 
 Data = Union[bytes, bytearray, memoryview]
 ShouldCancel = Optional[Callable[[], bool]]
 
 XZ_MAGIC = b"\xfd7zXZ\x00"
 GZIP_MAGIC = b"\x1f\x8b"
+#: The magic number of a zstd frame (``0xFD2FB528`` little endian).
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+#: Why zstd data is refused, and what to do instead.
+ZSTD_UNSUPPORTED = ("zstd-compressed data (such as a .ko.zst module) is not supported: decompress it first, for "
+                    "example with zstd -d, and import the result")
 BTF_PREFIXES = (b"\x9f\xeb\x01\x00", b"\xeb\x9f\x01\x00")
 BLOCK = 512
 #: Compressed bytes fed per call, and decompressed bytes asked for per call.
@@ -44,6 +53,8 @@ MAX_PAX = 65536
 XZ_MEMLIMIT = 128 << 20
 #: Raw BTF blobs and ELF files collected from one input, at most (the rest of the archive is not read).
 MAX_PAYLOADS = 64
+#: Decompressed xz or gzip streams that are neither BTF nor ELF kept for a header search, at most.
+MAX_RAW_PAYLOADS = 4
 #: Decompression calls that return nothing in a row before a stream counts as stuck.
 _MAX_STALLS = 4
 
@@ -94,7 +105,7 @@ def _lzma():
 
 
 def container_kind(data: Data) -> str:
-    """``'btf'``, ``'elf'``, ``'xz'``, ``'gzip'``, ``'tar'`` or ``'unknown'``, from the first bytes."""
+    """``'btf'``, ``'elf'``, ``'xz'``, ``'gzip'``, ``'zstd'``, ``'tar'`` or ``'unknown'``, from the first bytes."""
     head = bytes(data[:8])
     if head[:4] in BTF_PREFIXES:
         return "btf"
@@ -104,6 +115,8 @@ def container_kind(data: Data) -> str:
         return "xz"
     if head[:2] == GZIP_MAGIC:
         return "gzip"
+    if head[:4] == ZSTD_MAGIC:
+        return "zstd"
     if len(data) >= BLOCK and bytes(data[257:262]) == b"ustar" and _checksum_ok(bytes(data[:BLOCK])):
         return "tar"
     return "unknown"
@@ -372,20 +385,38 @@ def _btf_named(name: str) -> bool:
     return _strip_suffix(name, (".xz", ".gz")).lower().endswith(".btf")
 
 
+def _keep_raw(data: Data, name: str, raw_out: Optional[List[Tuple[str, bytes]]], notes: List[str]) -> None:
+    """Keep a decompressed stream that is neither BTF nor ELF for a header search (when the caller asked)."""
+    if raw_out is None:
+        return
+    if len(raw_out) >= MAX_RAW_PAYLOADS:
+        notes.append(f"decompressed data {name or '(unnamed)'} was not searched for BTF: only the first "
+                     f"{MAX_RAW_PAYLOADS} decompressed streams of an input are searched")
+        return
+    raw_out.append((name, bytes(data)))
+
+
 def _unpack(data: Data, name: str, budget: Budget, depth: int, out: List[Tuple[str, bytes]],
-            notes: List[str]) -> None:
+            notes: List[str], raw_out: Optional[List[Tuple[str, bytes]]] = None, decompressed: bool = False) -> None:
     kind = container_kind(data)
     if kind in ("btf", "elf"):
         out.append((name, bytes(data)))
         return
-    if kind == "unknown" or depth >= MAX_NESTING:
+    if kind == "zstd":
+        notes.append(f"{name or 'the data'}: {ZSTD_UNSUPPORTED}")
+        return
+    if kind == "unknown":
+        if decompressed:
+            _keep_raw(data, name, raw_out, notes)
+        return
+    if depth >= MAX_NESTING:
         return
     if kind == "xz":
         _unpack(decompress_xz(data, budget, notes=notes), _strip_suffix(name, (".xz", ".txz")), budget, depth + 1,
-                out, notes)
+                out, notes, raw_out, True)
     elif kind == "gzip":
         _unpack(decompress_gzip(data, budget, notes=notes), _strip_suffix(name, (".gz", ".tgz")), budget,
-                depth + 1, out, notes)
+                depth + 1, out, notes, raw_out, True)
     else:
         # *.btf members first, so the payload cap never drops one of them for another member (a stable sort).
         members = sorted(tar_members(data, budget), key=lambda item: not _btf_named(item[0]))
@@ -394,7 +425,13 @@ def _unpack(data: Data, name: str, budget: Budget, depth: int, out: List[Tuple[s
                 notes.append(f"at least {len(members) - index} archive members were not read: only the first "
                              f"{MAX_PAYLOADS} BTF or ELF payloads of an input are considered")
                 break
-            _unpack(contents, member, budget, depth + 1, out, notes)
+            _unpack(contents, member, budget, depth + 1, out, notes, raw_out)
+
+
+def nothing_inside(kind: str, notes: Sequence[str]) -> str:
+    """The message for a container with no BTF or ELF data inside, with the first notes about it."""
+    more = f"; and {len(notes) - 4} more" if len(notes) > 4 else ""
+    return f"no BTF or ELF data inside the {kind} container" + "".join(f"; {n}" for n in notes[:4]) + more
 
 
 def unpack(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = None,
@@ -414,6 +451,8 @@ def unpack(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = 
     kind = container_kind(raw)
     if kind == "unknown":
         raise ParseError("not BTF, ELF, xz, gzip or tar data")
+    if kind == "zstd":
+        raise ParseError(ZSTD_UNSUPPORTED)
     found: List[Tuple[str, bytes]] = []
     said = notes if notes is not None else []
     try:
@@ -421,6 +460,29 @@ def unpack(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = 
     except MemoryError:
         raise LimitError("not enough memory to unpack the input") from None
     if not found:
-        more = f"; and {len(said) - 4} more" if len(said) > 4 else ""
-        raise ParseError(f"no BTF or ELF data inside the {kind} container" + "".join(f"; {n}" for n in said[:4]) + more)
+        raise ParseError(nothing_inside(kind, said))
     return sorted(found, key=lambda item: (not item[0].lower().endswith(".btf"), -len(item[1])))
+
+
+def decompressed_streams(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = None,
+                         notes: Optional[List[str]] = None) -> List[Tuple[str, bytes]]:
+    """``(name, data)`` of every decompressed xz or gzip stream inside ``data`` that is neither BTF nor ELF.
+
+    The containers are walked as :func:`unpack` walks them (the same nesting,
+    payload cap and one budget of ``limit`` bytes), and at most
+    :data:`MAX_RAW_PAYLOADS` streams are returned (``notes`` says when more
+    were left out).  This is for a search of the streams for BTF headers (an
+    ``Image.gz``) after :func:`unpack` found nothing usable.  Data that is
+    not a container gives an empty list.
+    """
+    budget = _budget(limit, should_cancel)
+    raw = bytes(data)
+    if container_kind(raw) not in ("xz", "gzip", "tar"):
+        return []
+    said = notes if notes is not None else []
+    streams: List[Tuple[str, bytes]] = []
+    try:
+        _unpack(raw, "", budget, 0, [], said, streams)
+    except MemoryError:
+        raise LimitError("not enough memory to unpack the input") from None
+    return streams

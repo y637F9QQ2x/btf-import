@@ -173,7 +173,8 @@ def extract(read: Reader, ref: SectionRef, limit: int) -> bytes:
     ch_type = r.u32(0)
     expected = r.u64(8) if ref.wide else r.u32(4)
     if ch_type == ELFCOMPRESS_ZSTD:
-        raise ParseError("zstd-compressed section not supported", ref.offset)
+        raise ParseError(f"zstd-compressed section not supported ({ref.name}): this Python has no zstd decoder; "
+                         "decompress the section with an external tool and import the result", ref.offset)
     if ch_type != ELFCOMPRESS_ZLIB:
         raise ParseError(f"unknown section compression {ch_type}", ref.offset)
     if expected > limit:

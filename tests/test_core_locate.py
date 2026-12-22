@@ -294,3 +294,67 @@ def test_a_distilled_shell_held_by_value_does_not_make_a_struct_packed():
     entry = dict(build_plan(btf, split_only=True).types)["sk_entry"]
     assert (entry.align, entry.packed) == (4, False)
     assert entry.members[1].type == Named("struct", "in6_addr", 16, 4)  # the guess (8), lowered where it sits
+
+
+def test_carve_searches_bytes_in_overlapping_windows(monkeypatch):
+    monkeypatch.setattr(locate, "WINDOW", 64)
+    image = b"MZ" + bytes(0x101) + KERNEL.data + bytes(0x33) + small_blob() + bytes(7)
+    carver = locate.carve(image)
+    assert [(c.address, c.size, c.split) for c in carver.candidates] == [
+        (0x103, len(KERNEL.data), False), (0x103 + len(KERNEL.data) + 0x33, len(small_blob()), False)]
+    assert locate.carve(b"").candidates == []
+    limited = locate.carve(b"\x9f\xeb\x01\x00" * 4, max_probes=1)
+    assert limited.limited and "search stopped early" in limited.warnings[0]
+    with pytest.raises(AnalysisCancelled):
+        locate.carve(image, lambda: True)
+
+
+def test_from_bytes_searches_a_raw_image_for_btf():
+    image = b"MZ" + bytes(0x4FE) + KERNEL.data + bytes(0x100) + small_blob() + bytes(0x300)
+    found = locate.from_bytes(image)
+    assert found.main == KERNEL.data and found.base is None and found.address is None
+    assert found.origin == "BTF found at offset 0x500 of the data by searching it" and found.warnings == ()
+    assert [c.label for c in found.candidates] == [
+        f"BTF at offset {0x600 + len(KERNEL.data):#x} of the data (2 types)"]
+    assert all(c.address is None for c in found.candidates)
+    dump = memory_image([(0x2000, KERNEL.data)], 0x4000 + len(KERNEL.data), seed=5)
+    assert locate.from_bytes(b"\x00" + dump).main == KERNEL.data
+
+
+def test_from_bytes_refuses_data_with_only_split_btf_or_none():
+    with pytest.raises(ParseError, match="only split BTF of kernel modules was found by searching: split BTF at "
+                                         "offset 0x40 of the data"):
+        locate.from_bytes(bytes(0x40) + MODULE.data)
+    with pytest.raises(ParseError, match="not BTF, ELF, xz, gzip or tar data, and no BTF header was found in it$"):
+        locate.from_bytes(bytes(0x40) + b"\x9f\xeb\x01\x00" + bytes(64))
+
+
+def test_from_bytes_searches_decompressed_images():
+    image = b"MZ" + bytes(0x1FE) + KERNEL.data + bytes(0x80)
+    found = locate.from_bytes(gzip_bytes(image))
+    assert found.main == KERNEL.data and found.origin == "BTF found at offset 0x200 of the decompressed gzip data " \
+                                                         "by searching it"
+    found = locate.from_bytes(xz_bytes(image))
+    assert found.main == KERNEL.data and "of the decompressed xz data" in found.origin
+    found = locate.from_bytes(tar_bytes([("boot/Image.gz", gzip_bytes(image)), ("README", b"text")]))
+    assert found.main == KERNEL.data and found.origin == "BTF found at offset 0x200 of tar member boot/Image by " \
+                                                         "searching it"
+    # An ELF member without .BTF is reported as not used when the search finds the BTF elsewhere.
+    mixed = tar_bytes([("vmlinux", elf_file([(".text", b"\x90")])), ("Image.gz", gzip_bytes(image))])
+    found = locate.from_bytes(mixed)
+    assert found.main == KERNEL.data and found.warnings == ("tar member vmlinux: the ELF file has no .BTF section "
+                                                            "(not used)",)
+    # A usable payload wins: decompressed streams are only searched when nothing else is usable.
+    found = locate.from_bytes(tar_bytes([("Image.gz", gzip_bytes(image)), ("a.btf", small_blob())]))
+    assert found.main == small_blob() and found.origin == "tar member a.btf"
+    with pytest.raises(ParseError, match="^no BTF or ELF data inside the gzip container$"):
+        locate.from_bytes(gzip_bytes(b"plain text"))
+    with pytest.raises(ParseError, match="^no BTF or ELF data inside the gzip container$"):
+        locate.from_bytes(gzip_bytes(bytes(8) + MODULE.data))
+    with pytest.raises(ParseError, match="no usable BTF in the archive: vmlinux: the ELF file has no .BTF section"):
+        locate.from_bytes(tar_bytes([("vmlinux", elf_file([(".text", b"\x90")])), ("Image.gz", gzip_bytes(b"x"))]))
+
+
+def test_from_bytes_refuses_zstd_with_a_way_out():
+    with pytest.raises(ParseError, match="zstd -d"):
+        locate.from_bytes(b"\x28\xb5\x2f\xfd" + bytes(64))

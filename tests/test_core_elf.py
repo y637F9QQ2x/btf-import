@@ -196,3 +196,10 @@ def test_running_out_of_memory_while_inflating_is_a_limit(monkeypatch):
     monkeypatch.setattr(elf.zlib, "decompressobj", lambda: Hungry())
     with pytest.raises(LimitError, match="not enough memory to inflate section .BTF"):
         elf.extract(reader(data), ref, 1 << 20)
+
+
+def test_a_zstd_section_says_how_to_go_on():
+    data = elf_file([(".BTF", BTF)], zstd=(".BTF",))
+    ref = elf.find_sections(reader(data), len(data))[".BTF"]
+    with pytest.raises(ParseError, match=r"not supported \(\.BTF\): this Python has no zstd decoder; decompress"):
+        elf.extract(reader(data), ref, 1 << 20)

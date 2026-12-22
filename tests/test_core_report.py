@@ -164,3 +164,31 @@ def test_imported_functions_and_kernel_types_named_only():
     assert "| Imported kernel functions found by name | 3 |" in preview and "functions typed" not in preview
     quiet = R.markdown_report("T", "src", btf, build_plan(btf, ptr_size_hint=8))
     assert "Imported kernel functions" not in quiet and "referenced by name only" not in quiet
+
+
+def test_clone_names_and_lines():
+    assert R.clone_base("foo.isra.0") == "foo" and R.clone_base("foo.constprop.12") == "foo"
+    assert R.clone_base("foo.part.0.cold") == "foo" and R.clone_base("foo.cold") == "foo"
+    assert R.clone_base("foo.constprop.0.isra.0") == "foo"
+    for name in ("foo", ".isra.0", "foo.llvm.123", "foo.isra", "foo.isra.x", "foo.isra.0.bar", "x" * 900 + ".cold"):
+        assert R.clone_base(name) == ("foo" if name == "foo.isra" else None), name
+    assert R.clone_line("f", ["f.isra.0", "f.cold", "f.isra.0"]) == "f (as f.cold, f.isra.0)"
+    many = [f"f.part.{n}" for n in range(R.MAX_CLONES_SHOWN + 2)]
+    assert R.clone_line("f", many) == "f (as f.part.0, f.part.1, f.part.2, f.part.3 and 2 more)"
+
+
+def test_clone_rows_appear_only_when_there_are_clones(corpus_plan):
+    btf, plan = corpus_plan
+    counts = R.ApplyCounts(prototypes_missing=3, missing_functions=["a", "b", "c"])
+    markdown = R.markdown_report("t", "s", btf, plan, counts)
+    assert "compiler clones" not in markdown and "compiler clones" not in R.plaintext_report("t", "s", btf, plan, counts)
+    counts.clones_only = 2
+    counts.clone_functions = ["a (as a.isra.0)", "b (as b.cold)"]
+    markdown = R.markdown_report("t", "s", btf, plan, counts)
+    assert "| Functions missing from the view | 3 |\n| Of these, present only as compiler clones (not typed) | 2 |" \
+        in markdown
+    assert f"## {R.CLONES_HEADING}\n\na (as a.isra.0), b (as b.cold)" in markdown
+    plaintext = R.plaintext_report("t", "s", btf, plan, counts)
+    assert "  Of these, present only as compiler clones (not typed): 2" in plaintext
+    assert f"{R.CLONES_HEADING}:\n  a (as a.isra.0)\n  b (as b.cold)" in plaintext
+    assert "clones_only" not in R.state_value("s", {}, {}, {}, counts)["counts"]  # the stored state is unchanged

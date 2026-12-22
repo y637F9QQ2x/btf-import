@@ -1001,3 +1001,59 @@ def test_the_report_only_lookups_poll_for_cancellation(monkeypatch):
     cancelled = adapter.apply_plan(view, plan_of(), cancelled=lambda: True)
     assert cancelled.cancelled and not cancelled.reverted and view.user_types == {}
     assert any("nothing was changed" in t for _l, t, _g in bn.LOG)
+
+
+CLONED = (("schedule_tail", TEXT), ("_printk.cold", TEXT + 0x40), ("do_static.isra.0", TEXT + 0x80),
+          ("_printk.part.0", TEXT + 0xC0), ("unrelated.isra.0", TEXT + 0x100))
+
+
+def test_missing_functions_present_only_as_compiler_clones_are_reported():
+    view = elf_view(KERNEL.data, functions=CLONED)
+    counts = adapter.apply_plan(view, plan_of(), adapter.ApplyOptions(type_variables=False))
+    assert counts.prototypes_applied == 1 and counts.prototypes_missing == 3
+    assert sorted(counts.missing_functions) == ["_printk", "do_static", "same_fn"]  # the missing list is unchanged
+    assert counts.clones_only == 2
+    assert sorted(counts.clone_functions) == ["_printk (as _printk.cold, _printk.part.0)",
+                                              "do_static (as do_static.isra.0)"]
+    assert not any(f.has_user_type for f in view.functions if "." in f.name)  # clones are never typed
+    preview = adapter.preview_counts(elf_view(KERNEL.data, functions=CLONED), plan_of())
+    assert preview.clones_only == 2 and sorted(preview.clone_functions) == sorted(counts.clone_functions)
+    plain_view = adapter.preview_counts(elf_view(KERNEL.data, functions=(("schedule_tail", TEXT),)), plan_of())
+    assert plain_view.clones_only == 0 and plain_view.clone_functions == []
+
+
+def test_the_clone_search_is_cancellable_and_tolerates_odd_views(monkeypatch):
+    class Named:
+        def __init__(self, name):
+            self.name = name
+
+    class Nameless:
+        @property
+        def name(self):
+            raise RuntimeError("no symbol")
+
+    class View:
+        def __init__(self, functions):
+            self._functions = functions
+
+        @property
+        def functions(self):
+            if self._functions is None:
+                raise RuntimeError("no functions")
+            return self._functions
+
+    counts = adapter.ApplyCounts()
+    adapter.note_clones(View([Nameless(), Named("f.cold"), Named("g.isra.1")]), ["f", "g", "f"], counts)
+    assert counts.clones_only == 2 and counts.clone_functions == ["f (as f.cold)", "g (as g.isra.1)"]
+    counts = adapter.ApplyCounts()
+    adapter.note_clones(View(None), ["f"], counts)
+    adapter.note_clones(View([Named("f.cold")]), [], counts)
+    adapter.note_clones(View([Named("h.cold")]), ["f"], counts)
+    assert counts.clones_only == 0 and counts.clone_functions == []
+    monkeypatch.setattr(adapter, "MAX_LISTED", 1)
+    adapter.note_clones(View([Named("a.cold"), Named("b.cold")]), ["a", "b"], counts)
+    assert counts.clones_only == 2 and counts.clone_functions == ["a (as a.cold)"]
+    seen = []
+    with pytest.raises(AnalysisCancelled):
+        adapter.note_clones(View([Named(f"x{n}") for n in range(adapter.POLL + 1)]), ["f"], adapter.ApplyCounts(),
+                            lambda: True, seen.append)

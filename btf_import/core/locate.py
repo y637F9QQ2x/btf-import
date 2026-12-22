@@ -4,7 +4,10 @@ The view adapter reads the view in overlapping windows and hands each one to a
 :class:`Carver`; every hit of the BTF magic is checked with
 :func:`~.btf.probe_header` first and only then walked once with
 :func:`~.btf.survey`, at most :data:`~.model.MAX_CANDIDATES` times per search
-(only the blob that is chosen is parsed, by :func:`load`).
+(only the blob that is chosen is parsed, by :func:`load`).  :func:`from_bytes`
+searches the same way, with :func:`carve`, through file data that is not BTF,
+ELF or a container (a raw arm64 ``Image`` or a memory dump) and through a
+decompressed stream that is neither BTF nor ELF (an ``Image.gz``).
 """
 
 from __future__ import annotations
@@ -14,13 +17,13 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Set, Tuple, Union
 
 from . import btf as btf_reader
-from .archive import Budget, container_kind, unpack
+from .archive import Budget, container_kind, decompressed_streams, unpack
 from .elf import extract, find_sections
 from .errors import AnalysisCancelled, LimitError, ParseError
 from .model import MAX_BLOB, MAX_CANDIDATES, MAX_HEADER, Btf
 
-__all__ = ["OVERLAP", "PREFIXES", "WINDOW", "BtfInput", "Candidate", "Carver", "choose", "from_bytes", "from_elf",
-           "load", "needs_base", "scan_window", "validate"]
+__all__ = ["OVERLAP", "PREFIXES", "WINDOW", "BtfInput", "Candidate", "Carver", "carve", "choose", "from_bytes",
+           "from_elf", "load", "needs_base", "scan_window", "validate"]
 
 Data = Union[bytes, bytearray, memoryview]
 ReadAt = Callable[[int, int], bytes]
@@ -204,11 +207,87 @@ def _bytes_reader(data: bytes) -> ReadAt:
     return read
 
 
+def carve(data: Data, should_cancel: ShouldCancel = None, *, max_candidates: int = MAX_CANDIDATES,
+          max_probes: int = MAX_PROBES) -> Carver:
+    """A :class:`Carver` fed with ``data`` in overlapping windows, as the view search does (offsets as addresses)."""
+    raw = bytes(data)
+    carver = Carver(_bytes_reader(raw), should_cancel, max_candidates=max_candidates, max_probes=max_probes)
+    view = memoryview(raw)
+    pos = 0
+    end = len(raw)
+    while pos < end and not carver.limited:
+        if should_cancel is not None and should_cancel():
+            raise AnalysisCancelled("cancelled while searching for BTF")
+        length = min(WINDOW, end - pos)
+        carver.feed(view[pos:pos + length], pos, end)
+        if pos + length >= end:
+            break
+        pos += length - OVERLAP
+    return carver
+
+
+def _carved(payloads: List[Tuple[str, bytes]], should_cancel: ShouldCancel, notes: List[str]) -> Optional[BtfInput]:
+    """The largest whole blob :func:`carve` finds in the ``(where, data)`` payloads; ``None`` when there is none.
+
+    ``notes`` receives the searches' limit warnings and, when only split BTF
+    was found, a line that lists it.
+    """
+    found: List[Tuple[Candidate, str, bytes, int]] = []
+    for where, payload in payloads:
+        carver = carve(payload, should_cancel)
+        notes.extend(carver.warnings)
+        for c in carver.candidates:
+            offset = c.address or 0
+            kind = "split BTF" if c.split else "BTF"
+            label = f"{kind} at offset {offset:#x} of {where} ({c.types} types)"
+            found.append((dataclasses.replace(c, address=None, label=label), where, payload, offset))
+    whole = [item for item in found if not item[0].split]
+    if not whole:
+        if found:
+            notes.append("only split BTF of kernel modules was found by searching: "
+                         + "; ".join(item[0].label for item in found[:8]))
+        return None
+    best = max(whole, key=lambda item: (item[0].size, -item[3]))
+    candidate, where, payload, offset = best
+    others = tuple(item[0] for item in found if item is not best)
+    return BtfInput(payload[offset:offset + candidate.size], None,
+                    f"BTF found at offset {offset:#x} of {where} by searching it", None, others)
+
+
+def _search_streams(raw: bytes, kind: str, limit: int, should_cancel: ShouldCancel,
+                    notes: List[str]) -> Optional[BtfInput]:
+    """The BTF :func:`carve` finds in the decompressed streams of a container that held nothing usable, or ``None``.
+
+    The second walk repeats the first pass's notes about the containers;
+    ``notes`` (the first pass's other findings) come before them in the
+    warnings of the result.
+    """
+    said: List[str] = []
+    try:
+        streams = decompressed_streams(raw, Budget(limit, should_cancel), notes=said)
+    except ParseError:  # the first pass's error stands
+        return None
+    if not streams:
+        return None
+    named = [(f"{kind} member {name}" if name else f"the decompressed {kind} data", data) for name, data in streams]
+    carved = _carved(named, should_cancel, said)
+    if carved is None:
+        return None
+    return dataclasses.replace(carved, warnings=tuple(notes) + tuple(said))
+
+
 def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = None) -> BtfInput:
     """The BTF in a raw blob, an ELF file, or an xz/gzip/tar container (the best payload; the others are listed).
 
     One budget of ``limit`` bytes covers everything the containers and the ELF
     sections inside them produce, and ``should_cancel`` is polled throughout.
+    Data that is none of these (a raw kernel ``Image``, a memory dump), and a
+    decompressed stream that is neither BTF nor ELF (an ``Image.gz``) when the
+    container holds nothing else usable, are searched for validated BTF
+    headers with :func:`carve` (the same caps as the view search; the
+    container is decompressed a second time for that, under a budget of its
+    own, only when the first pass found nothing usable).  zstd data is refused
+    with a message that says how to decompress it.
     """
     raw = bytes(data)
     kind = container_kind(raw)
@@ -217,12 +296,26 @@ def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = 
     if kind == "elf":
         return from_elf(_bytes_reader(raw), len(raw), limit, should_cancel=should_cancel)
     if kind == "unknown":
-        raise ParseError("not BTF, ELF, xz, gzip or tar data")
+        said: List[str] = []
+        carved = _carved([("the data", raw)], should_cancel, said)
+        if carved is None:
+            raise ParseError("not BTF, ELF, xz, gzip or tar data, and no BTF header was found in it"
+                             + "".join(f"; {note}" for note in said[:4]))
+        return dataclasses.replace(carved, warnings=tuple(said))
     budget = Budget(limit, should_cancel)
     usable: List[Tuple[Tuple[bool, bool, int], str, BtfInput, Candidate]] = []
     problems = []
     notes: List[str] = []
-    for name, payload in unpack(raw, budget, notes=notes):
+    try:
+        payloads = unpack(raw, budget, notes=notes)
+    except LimitError:
+        raise
+    except ParseError:
+        searched = _search_streams(raw, kind, limit, should_cancel, [])
+        if searched is None:
+            raise
+        return searched
+    for name, payload in payloads:
         label = name or "(unnamed)"
         budget.poll("reading the archive")
         try:
@@ -240,6 +333,10 @@ def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = 
         candidate = Candidate(None, len(found.main), split, 0, label)
         usable.append(((not name.lower().endswith(".btf"), split, -len(found.main)), label, found, candidate))
     if not usable:
+        problem_notes = [f"{kind} member {problem} (not used)" for problem in problems]
+        searched = _search_streams(raw, kind, limit, should_cancel, problem_notes)
+        if searched is not None:
+            return searched
         more = f"; and {len(problems) - 4} more" if len(problems) > 4 else ""
         raise ParseError("no usable BTF in the archive" + (": " + "; ".join(problems[:4]) + more if problems else "")
                          + "".join(f"; {note}" for note in notes[:4])

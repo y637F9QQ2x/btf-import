@@ -57,7 +57,12 @@ from the `BTF Type Import` logger.
   BTF headers (raw kernel `Image` files and memory dumps). Import BTF from
   File... reads a raw BTF blob (such as a copy of `/sys/kernel/btf/vmlinux`),
   an ELF file (`vmlinux`, `.ko`, eBPF `.o`), and gzip, xz and tar files,
-  including BTFHub's `.btf.tar.xz` archives.
+  including BTFHub's `.btf.tar.xz` archives. A file that is none of these
+  (a raw arm64 `Image`, a memory dump), and a gzip or xz file that holds
+  neither BTF nor ELF (an arm64 `Image.gz`), is searched for validated BTF
+  headers the same way as a view. zstd files (such as `.ko.zst` modules)
+  are recognised and refused with a message to decompress them first
+  (`zstd -d`): Python 3.10 to 3.13 have no zstd decoder.
 - **Kernel modules.** Split BTF continues the type ids and strings of its
   kernel's BTF. A module built out of tree carries a distilled base,
   `.BTF.base`, which keeps the kernel types the module uses with their sizes
@@ -113,7 +118,7 @@ packages.
 | Command | What it does |
 |---|---|
 | Plugins > BTF Type Import > Import BTF from View | Finds the view's BTF (its file's `.BTF`, `__start_BTF`/`__stop_BTF`, or a search of the view) and applies it. |
-| Plugins > BTF Type Import > Import BTF from File... | Asks for a file (raw BTF, `vmlinux`, `.ko`, eBPF `.o`, `.gz`, `.xz`, `.tar`) and applies its BTF to the view. |
+| Plugins > BTF Type Import > Import BTF from File... | Asks for a file (raw BTF, `vmlinux`, `.ko`, eBPF `.o`, `.gz`, `.xz`, `.tar`, or a raw image that is searched for BTF headers) and applies its BTF to the view. |
 | Plugins > BTF Type Import > Show BTF Report (No Changes) | Reads the view's BTF and reports what an import would apply, without changing the view. |
 
 Notes:
@@ -131,7 +136,9 @@ Notes:
   `.BTF.base` (the base must come from the same kernel build).
 - The report lists the header, every kind with its count, what was defined,
   kept, renamed and skipped, the names with conflicting prototypes, the
-  functions missing from the view, the variables that could not be mapped,
+  functions missing from the view (and, separately, those of them the view
+  has only as compiler clones such as `.isra.0` or `.cold`, which are not
+  typed), the variables that could not be mapped,
   the kernel types referenced by name only and the imported kernel functions
   that were typed.
 
@@ -182,12 +189,15 @@ print(parsed.count, len(result.types), len(result.prototypes), len(result.variab
 
 - Prototypes go only to functions whose name equals the BTF name. Compiler
   clones (`.isra`, `.constprop`, `.part`, `.cold`) have other signatures and
-  are not typed, and functions are never created: the view's analysis or a
-  symbol source decides where functions are.
+  are not typed (the report lists the missing functions the view has only
+  as such clones), and functions are never created: the view's analysis or
+  a symbol source decides where functions are.
 - kallsyms recovery and `__ksymtab` naming are not done here; use kallsyms
   (bn-kallsyms) or vmlinux-to-elf first on stripped images.
-- Compressed kernel images (`bzImage`, `Image.gz`) are not decompressed.
-  Open the decompressed `Image`, a `vmlinux`, or the BTF itself.
+- An x86 `bzImage` is not unpacked, and zstd, lz4 or lzo compressed data
+  is not decompressed. Open the decompressed image, a `vmlinux`, or the BTF
+  itself. A gzip or xz compressed `Image` can be read with Import BTF from
+  File.
 - Without `btf_import.baseFile`, a module's distilled base (`.BTF.base`)
   gives only the sizes of the kernel types the module uses: they are
   referenced by name and not defined (import the kernel's BTF first, or set

@@ -433,3 +433,12 @@ def test_a_blob_skipped_by_a_limit_while_searching_is_logged_as_a_warning(monkey
     assert task.completed
     assert any(level == "warn" and "skipped: more than 3 BTF types" in t for level, t, _g in bn.LOG)
     assert "skipped: more than 3 BTF types" in bn.REPORTS[-1][2]
+
+
+def test_import_from_file_searches_a_compressed_raw_image(tmp_path):
+    path = tmp_path / "Image.gz"
+    path.write_bytes(gzip_bytes(b"MZ" + bytes(0x3FE) + KERNEL.data + bytes(0x100)))
+    bn.queue_response("get_open_filename_input", str(path))
+    task = plugin.import_from_file(elf_view(b"\x00not BTF"))
+    assert task.completed and task.counts.types_defined == 20 and task.counts.prototypes_applied == 4
+    assert "Image.gz: BTF found at offset 0x400 of the decompressed gzip data by searching it" in bn.REPORTS[-1][2]

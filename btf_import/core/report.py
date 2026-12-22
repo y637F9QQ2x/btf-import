@@ -7,6 +7,7 @@ or HTML markup), so a crafted name cannot break the report.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
@@ -14,8 +15,8 @@ from typing import Any, List, Mapping, Optional, Sequence, Tuple
 from .model import KIND_NAMES, LINKAGE_NAMES, NR_KINDS, Btf
 from .plan import ImportPlan, VarDecl, describe
 
-__all__ = ["STATE_FORMAT", "STATE_KEY", "STATE_VERSION", "ApplyCounts", "OwnedState", "markdown_report",
-           "md_escape", "plain", "plaintext_report", "read_state", "state_value"]
+__all__ = ["STATE_FORMAT", "STATE_KEY", "STATE_VERSION", "ApplyCounts", "OwnedState", "clone_base", "clone_line",
+           "markdown_report", "md_escape", "plain", "plaintext_report", "read_state", "state_value"]
 
 STATE_KEY = "btf_import.state"
 STATE_FORMAT = "btf-import-state"
@@ -25,6 +26,8 @@ MAX_TEXT = 200
 MAX_PERCPU_ROWS = 500
 MAX_WARNINGS_SHOWN = 50
 MAX_LISTED = 100
+#: The report section that lists functions the view has only as compiler clones.
+CLONES_HEADING = "Functions present only as compiler clones (not typed)"
 #: How the report says each kind (0 to 22) is used.
 KIND_FATE = ("ignored", "base types", "pointers", "arrays", "defined", "defined", "defined", "named references",
              "defined", "qualifiers", "qualifiers", "dropped", "prototypes", "function types", "variables",
@@ -32,6 +35,10 @@ KIND_FATE = ("ignored", "base types", "pointers", "arrays", "defined", "defined"
              "counted only", "counted only")
 #: Characters escaped with a backslash in Markdown (``<``, ``>`` and ``&`` become HTML entities).
 _MD_SPECIAL = frozenset("\\`*_[]|#")
+#: The suffixes GCC gives the clones it makes of a function (``.isra.0``, ``.constprop.1``, ``.part.0``, ``.cold``).
+_CLONE_SUFFIX = re.compile(r"(?:\.(?:isra|constprop|part|cold)(?:\.[0-9]+)?)+")
+#: Clone names shown per function in the report, at most.
+MAX_CLONES_SHOWN = 4
 
 
 def plain(text: Any, limit: int = MAX_TEXT) -> str:
@@ -60,6 +67,22 @@ def md_escape(text: Any, limit: int = MAX_TEXT) -> str:
         else:
             out.append(char)
     return "".join(out)
+
+
+def clone_base(name: str) -> Optional[str]:
+    """The function a compiler clone name was made from (``foo`` for ``foo.isra.0`` or ``foo.part.0.cold``), else None."""
+    dot = name.find(".")
+    if dot <= 0 or len(name) > 4 * MAX_TEXT:
+        return None
+    return name[:dot] if _CLONE_SUFFIX.fullmatch(name, dot) else None
+
+
+def clone_line(name: str, clones: Sequence[str]) -> str:
+    """One report entry: a function missing from the view and the compiler clones of it that the view has."""
+    unique = sorted(set(clones))
+    shown = ", ".join(unique[:MAX_CLONES_SHOWN])
+    more = f" and {len(unique) - MAX_CLONES_SHOWN} more" if len(unique) > MAX_CLONES_SHOWN else ""
+    return f"{name} (as {shown}{more})"
 
 
 @dataclass
@@ -94,6 +117,9 @@ class ApplyCounts:
     missing_functions: List[str] = field(default_factory=list)
     unmapped: List[VarDecl] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    #: Of the functions missing from the view, those it has only as compiler clones (not typed), and their entries.
+    clones_only: int = 0
+    clone_functions: List[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         names = ("types_defined", "types_kept", "types_failed", "prototypes_applied", "prototypes_kept",
@@ -200,8 +226,10 @@ def _summary_rows(plan: ImportPlan, counts: ApplyCounts) -> List[Tuple[str, str]
                  ("Types that failed", str(counts.types_failed))]
     rows += [("Prototypes planned", str(len(plan.prototypes))),
              ("Functions found by name", str(counts.functions_found)),
-             ("Functions missing from the view", str(counts.prototypes_missing)),
-             ("Names with differing prototypes (skipped)", str(len(plan.ambiguous)))]
+             ("Functions missing from the view", str(counts.prototypes_missing))]
+    if counts.clones_only:
+        rows += [("Of these, present only as compiler clones (not typed)", str(counts.clones_only))]
+    rows += [("Names with differing prototypes (skipped)", str(len(plan.ambiguous)))]
     if counts.applied:
         rows += [("Prototypes applied", str(counts.prototypes_applied)),
                  ("Existing function types kept", str(counts.prototypes_kept)),
@@ -262,6 +290,7 @@ def markdown_report(title: str, source: str, btf: Btf, plan: ImportPlan, counts:
         out += ["", f"{counts.errors} API calls failed; the first ones are in the log."]
     sections = [("Existing definitions kept", counts.kept_types),
                 ("Functions missing from the view", counts.missing_functions),
+                (CLONES_HEADING, counts.clone_functions),
                 ("Names with differing prototypes", list(plan.ambiguous)),
                 ("Kernel types referenced by name only", list(plan.named_only))]
     for heading, names in sections:
@@ -314,6 +343,7 @@ def plaintext_report(title: str, source: str, btf: Btf, plan: ImportPlan,
     out += ["", "Summary:"] + [f"  {k}: {plain(v)}" for k, v in _summary_rows(plan, counts)]
     for heading, names in (("Existing definitions kept", counts.kept_types),
                            ("Functions missing from the view", counts.missing_functions),
+                           (CLONES_HEADING, counts.clone_functions),
                            ("Names with differing prototypes", list(plan.ambiguous)),
                            ("Kernel types referenced by name only", list(plan.named_only))):
         if names:

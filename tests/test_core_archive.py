@@ -337,3 +337,48 @@ def test_a_stuck_later_gzip_member_is_noted(monkeypatch):
 def lzma_bytes(data: bytes, *, preset: int) -> bytes:
     import lzma
     return lzma.compress(data, format=lzma.FORMAT_XZ, preset=preset)
+
+
+ZSTD_FRAME = b"\x28\xb5\x2f\xfd" + bytes(32)
+
+
+def test_zstd_data_is_recognised_and_refused_with_a_way_out():
+    assert archive.container_kind(ZSTD_FRAME) == "zstd"
+    with pytest.raises(ParseError, match="zstd-compressed data .* zstd -d"):
+        archive.unpack(ZSTD_FRAME, LIMIT)
+    with pytest.raises(ParseError, match="no BTF or ELF data inside the tar container; kvm.ko.zst: zstd-compressed"):
+        archive.unpack(tar_bytes([("kvm.ko.zst", ZSTD_FRAME)]), LIMIT)
+    notes = []
+    found = archive.unpack(tar_bytes([("kvm.ko.zst", ZSTD_FRAME), ("a.btf", BTF)]), LIMIT, notes=notes)
+    assert found == [("a.btf", BTF)] and notes == [f"kvm.ko.zst: {archive.ZSTD_UNSUPPORTED}"]
+    notes = []
+    with pytest.raises(ParseError, match="the data: zstd-compressed"):
+        archive.unpack(gzip_bytes(ZSTD_FRAME), LIMIT, notes=notes)
+
+
+def test_decompressed_streams_that_are_neither_btf_nor_elf_are_kept_for_a_search():
+    image = b"MZ" + bytes(0x100) + BTF + bytes(0x40)
+    with pytest.raises(ParseError, match="no BTF or ELF data inside the gzip container"):
+        archive.unpack(gzip_bytes(image), LIMIT)  # unpack itself is unchanged
+    assert archive.decompressed_streams(gzip_bytes(image), LIMIT) == [("", image)]
+    streams = archive.decompressed_streams(tar_bytes([("Image.gz", gzip_bytes(image)), ("notes.txt", b"text")]), LIMIT)
+    assert streams == [("Image", image)]  # a tar member that was not decompressed is not kept
+    assert archive.decompressed_streams(tar_bytes([("notes.txt", b"text")]), LIMIT) == []
+    assert archive.decompressed_streams(image, LIMIT) == [] and archive.decompressed_streams(BTF, LIMIT) == []
+    found = archive.decompressed_streams(tar_bytes([("Image.xz", xz_bytes(image)), ("b.btf", BTF)]), LIMIT)
+    assert found == [("Image", image)]
+    members = [(f"Image{n}.gz", gzip_bytes(image + bytes([n]))) for n in range(archive.MAX_RAW_PAYLOADS + 2)]
+    notes = []
+    streams = archive.decompressed_streams(tar_bytes(members), 1 << 24, notes=notes)
+    assert [name for name, _data in streams] == [f"Image{n}" for n in range(archive.MAX_RAW_PAYLOADS)]
+    assert len(notes) == 2 and all("was not searched for BTF" in note for note in notes)
+    with pytest.raises(LimitError):
+        archive.decompressed_streams(gzip_bytes(image), 16)
+
+
+def test_decompressed_streams_turn_memory_errors_into_limit_errors(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise MemoryError
+    monkeypatch.setattr(archive, "_unpack", boom)
+    with pytest.raises(LimitError, match="not enough memory"):
+        archive.decompressed_streams(gzip_bytes(BTF), LIMIT)

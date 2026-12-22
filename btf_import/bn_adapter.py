@@ -19,7 +19,7 @@ from .core.locate import OVERLAP, WINDOW, BtfInput, Carver, choose
 from .core.model import MAX_BLOB, MAX_DECOMPRESSED
 from .core.plan import (IR, Array, Bool, Bytes, Char, Definition, EnumDef, Float, Func, FuncDecl, ImportPlan, Inline,
                         Int, Named, Ptr, Qual, StructDef, TypedefDef, VarDecl, Void)
-from .core.report import STATE_KEY, ApplyCounts, OwnedState, plain, read_state, state_value
+from .core.report import STATE_KEY, ApplyCounts, OwnedState, clone_base, clone_line, plain, read_state, state_value
 
 __all__ = [
     "LOGGER_NAME", "ApplyOptions", "ApplySummary", "TypeFactory", "apply_plan", "extern_names", "fingerprint",
@@ -589,6 +589,41 @@ def _pace(index: int, total: int, cancelled: Cancelled, progress: Progress, what
             progress(f"{what} ({index}/{total})")
 
 
+def note_clones(bv, missing: List[str], counts: ApplyCounts, cancelled: Cancelled = None,
+                progress: Progress = None) -> None:
+    """Count the ``missing`` functions that the view has only as compiler clones (``foo.isra.0``, ``foo.cold``).
+
+    Report only: nothing is typed (a clone's signature differs).  The
+    missing count stays as it is; ``counts.clones_only`` says how many of
+    those the view has as clones, and ``counts.clone_functions`` lists them
+    (at most :data:`MAX_LISTED`) with their clone names.
+    """
+    if not missing:
+        return
+    wanted = set(missing)
+    try:
+        functions = list(bv.functions or [])
+    except Exception as exc:  # a view that cannot list its functions: the report just has no clone row
+        log("debug", f"could not list the view's functions to look for compiler clones: {exc}")
+        return
+    found: Dict[str, List[str]] = {}
+    total = len(functions)
+    for index, function in enumerate(functions):
+        _pace(index, total, cancelled, progress, "Looking for compiler clones")
+        try:
+            name = str(function.name)
+        except Exception:  # a function without a readable name cannot be a clone of a missing one
+            continue
+        base = clone_base(name)
+        if base is not None and base in wanted:
+            found.setdefault(base, []).append(name)
+    if not found:
+        return
+    ordered = [name for name in dict.fromkeys(missing) if name in found]
+    counts.clones_only = len(ordered)
+    counts.clone_functions = [clone_line(name, found[name]) for name in ordered[:MAX_LISTED]]
+
+
 def locate_variables(bv, plan: ImportPlan, notes: Optional[List[str]] = None, cancelled: Cancelled = None,
                      progress: Progress = None) -> Tuple[List[Tuple[VarDecl, int]], List[VarDecl]]:
     """``(mapped (variable, address) pairs, unmapped variables)``: by DATASEC section and offset, then by symbol.
@@ -767,6 +802,7 @@ class _Applier:
     # -- prototypes
     def apply_prototypes(self) -> None:
         total = len(self.plan.prototypes)
+        missing: List[str] = []
         for index, decl in enumerate(self.plan.prototypes):
             self.poll(index, f"Applying prototypes ({index}/{total})", 1 + _elements(decl))
             try:
@@ -776,6 +812,7 @@ class _Applier:
                 continue
             if not functions:
                 self.counts.prototypes_missing += 1
+                missing.append(decl.name)
                 if len(self.counts.missing_functions) < MAX_LISTED:
                     self.counts.missing_functions.append(decl.name)
                 continue
@@ -798,6 +835,7 @@ class _Applier:
                 self.counts.prototypes_applied += 1
                 # The type as built: function.type is the analysis' view of it, which may lag until analysis runs.
                 self.functions[start] = proto_fingerprint(func_type, self.cancelled)
+        note_clones(self.bv, missing, self.counts, self.cancelled, self.progress)
 
     def keep_function(self, function: Any, start: int) -> bool:
         """A function typed by the user, another plugin or debug information, and not by an earlier run."""
@@ -982,6 +1020,7 @@ def preview_counts(bv, plan: ImportPlan, cancelled: Cancelled = None, progress: 
     counts.unmapped = unmapped
     counts.variables_mapped = len(mapped)
     total = len(plan.prototypes)
+    missing: List[str] = []
     _check(cancelled, "looking up functions")
     for index, decl in enumerate(plan.prototypes):
         _pace(index, total, cancelled, progress, "Looking up functions")
@@ -993,8 +1032,10 @@ def preview_counts(bv, plan: ImportPlan, cancelled: Cancelled = None, progress: 
             counts.functions_found += found
         else:
             counts.prototypes_missing += 1
+            missing.append(decl.name)
             if len(counts.missing_functions) < MAX_LISTED:
                 counts.missing_functions.append(decl.name)
+    note_clones(bv, missing, counts, cancelled, progress)
     total = len(plan.externs)
     for index, decl in enumerate(plan.externs):
         _pace(index, total, cancelled, progress, "Looking up imported functions")

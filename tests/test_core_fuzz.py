@@ -631,3 +631,38 @@ def test_random_fan_out_under_duplicate_names_plans_without_internal_errors():
         assert not any("internal error" in w for w in result.warnings), (iteration, result.warnings)
         planned += 1
     assert planned > ITERATIONS // 2
+
+
+def _image_seeds() -> list:
+    kernel = kernel_corpus()
+    module = split_corpus(kernel)
+    image = b"MZ" + bytes(0x1FE) + kernel.data + bytes(0x40) + module.data + bytes(0x20)
+    dump = b"\x00" + memory_image([(0x400, kernel.data)], 0x800 + len(kernel.data), seed=7)
+    return [image, dump, gzip_bytes(image), xz_bytes(image), tar_bytes([("Image.gz", gzip_bytes(image))]),
+            b"\x28\xb5\x2f\xfd" + image]
+
+
+def test_from_bytes_searching_raw_and_compressed_images():
+    """Raw images, Image.gz-like streams and zstd frames: only ParseError, and the searched blob parses."""
+    rng = random.Random(SEED + 41)
+    seeds = _image_seeds()
+    base = kernel_corpus().data
+    loaded = 0
+    for _ in range(ITERATIONS):
+        data = rng.choice(seeds)
+        if data[:2] == b"\x1f\x8b":
+            mutant = mutate_gzip(rng, data)
+        elif data[:6] == b"\xfd7zXZ\x00":
+            mutant = mutate_xz(rng, data)
+        else:
+            mutant = mutate(rng, data)
+        try:
+            found = locate.from_bytes(mutant, rng.choice(BUDGETS + (1 << 22,)))
+            parsed = locate.load(found, base if rng.random() < 0.5 else None)
+        except ParseError:
+            continue
+        loaded += 1
+        if loaded % 8 == 0:
+            result = build_plan(parsed, split_only=parsed.base is not None)
+            assert not any("internal error" in w for w in result.warnings), result.warnings
+    assert loaded > ITERATIONS // 50
