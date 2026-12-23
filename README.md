@@ -58,9 +58,9 @@ from the `BTF Type Import` logger.
   File... reads a raw BTF blob (such as a copy of `/sys/kernel/btf/vmlinux`),
   an ELF file (`vmlinux`, `.ko`, eBPF `.o`), and gzip, xz and tar files,
   including BTFHub's `.btf.tar.xz` archives. A file that is none of these
-  (a raw arm64 `Image`, a memory dump), and a gzip or xz file that holds
-  neither BTF nor ELF (an arm64 `Image.gz`), is searched for validated BTF
-  headers the same way as a view. zstd files (such as `.ko.zst` modules)
+  (a raw arm64 `Image`, a memory dump), and a gzip, xz or tar file that
+  holds neither BTF nor ELF (an arm64 `Image.gz`, or an `Image` in a tar
+  archive), is searched for validated BTF headers the same way as a view. zstd files (such as `.ko.zst` modules)
   are recognised and refused with a message to decompress them first
   (`zstd -d`): Python 3.10 to 3.13 have no zstd decoder.
 - **Kernel modules.** Split BTF continues the type ids and strings of its

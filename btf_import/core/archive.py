@@ -53,7 +53,7 @@ MAX_PAX = 65536
 XZ_MEMLIMIT = 128 << 20
 #: Raw BTF blobs and ELF files collected from one input, at most (the rest of the archive is not read).
 MAX_PAYLOADS = 64
-#: Decompressed xz or gzip streams that are neither BTF nor ELF kept for a header search, at most.
+#: Decompressed streams and tar members that are neither BTF nor ELF kept for a header search, at most (the largest).
 MAX_RAW_PAYLOADS = 4
 #: Decompression calls that return nothing in a row before a stream counts as stuck.
 _MAX_STALLS = 4
@@ -385,15 +385,39 @@ def _btf_named(name: str) -> bool:
     return _strip_suffix(name, (".xz", ".gz")).lower().endswith(".btf")
 
 
+def _has_btf_magic(data: Data) -> bool:
+    """Whether ``data`` holds a BTF magic value anywhere (searched in overlapping chunks)."""
+    view = _view(data)
+    overlap = len(BTF_PREFIXES[0]) - 1
+    pos = 0
+    while pos < len(view):
+        chunk = view[pos:pos + _IN_CHUNK + overlap].tobytes()
+        if any(prefix in chunk for prefix in BTF_PREFIXES):
+            return True
+        pos += _IN_CHUNK
+    return False
+
+
 def _keep_raw(data: Data, name: str, raw_out: Optional[List[Tuple[str, bytes]]], notes: List[str]) -> None:
-    """Keep a decompressed stream that is neither BTF nor ELF for a header search (when the caller asked)."""
-    if raw_out is None:
+    """Keep data that is neither BTF nor ELF for a header search (when the caller asked).
+
+    Data without any BTF magic value cannot hold BTF and is not kept, so
+    small unrelated files (compressed documentation) never take a place.
+    At most :data:`MAX_RAW_PAYLOADS` are kept: the largest ones (the earlier
+    one on a tie), and ``notes`` names every one that is left out.
+    """
+    if raw_out is None or not _has_btf_magic(data):
         return
-    if len(raw_out) >= MAX_RAW_PAYLOADS:
-        notes.append(f"decompressed data {name or '(unnamed)'} was not searched for BTF: only the first "
-                     f"{MAX_RAW_PAYLOADS} decompressed streams of an input are searched")
+    if len(raw_out) < MAX_RAW_PAYLOADS:
+        raw_out.append((name, bytes(data)))
         return
-    raw_out.append((name, bytes(data)))
+    left_out = name
+    smallest = min(range(len(raw_out)), key=lambda index: (len(raw_out[index][1]), -index))
+    if len(data) > len(raw_out[smallest][1]):
+        left_out = raw_out.pop(smallest)[0]
+        raw_out.append((name, bytes(data)))
+    notes.append(f"decompressed data {left_out or '(unnamed)'} was not searched for BTF: only the "
+                 f"{MAX_RAW_PAYLOADS} largest streams of an input that hold a BTF magic value are searched")
 
 
 def _unpack(data: Data, name: str, budget: Budget, depth: int, out: List[Tuple[str, bytes]],
@@ -425,7 +449,7 @@ def _unpack(data: Data, name: str, budget: Budget, depth: int, out: List[Tuple[s
                 notes.append(f"at least {len(members) - index} archive members were not read: only the first "
                              f"{MAX_PAYLOADS} BTF or ELF payloads of an input are considered")
                 break
-            _unpack(contents, member, budget, depth + 1, out, notes, raw_out)
+            _unpack(contents, member, budget, depth + 1, out, notes, raw_out, raw_out is not None)
 
 
 def nothing_inside(kind: str, notes: Sequence[str]) -> str:
@@ -466,14 +490,15 @@ def unpack(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = 
 
 def decompressed_streams(data: Data, limit: Union[int, Budget], should_cancel: ShouldCancel = None,
                          notes: Optional[List[str]] = None) -> List[Tuple[str, bytes]]:
-    """``(name, data)`` of every decompressed xz or gzip stream inside ``data`` that is neither BTF nor ELF.
+    """``(name, data)`` of the decompressed xz or gzip streams and tar members inside ``data`` that are
+    neither BTF nor ELF but hold a BTF magic value.
 
     The containers are walked as :func:`unpack` walks them (the same nesting,
     payload cap and one budget of ``limit`` bytes), and at most
-    :data:`MAX_RAW_PAYLOADS` streams are returned (``notes`` says when more
-    were left out).  This is for a search of the streams for BTF headers (an
-    ``Image.gz``) after :func:`unpack` found nothing usable.  Data that is
-    not a container gives an empty list.
+    :data:`MAX_RAW_PAYLOADS` of them are returned, the largest (``notes``
+    names each one left out).  This is for a search for BTF headers (an
+    ``Image.gz``, or a plain ``Image`` in a tar archive) after :func:`unpack`
+    found nothing usable.  Data that is not a container gives an empty list.
     """
     budget = _budget(limit, should_cancel)
     raw = bytes(data)

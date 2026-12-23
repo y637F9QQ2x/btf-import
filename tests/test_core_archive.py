@@ -382,3 +382,25 @@ def test_decompressed_streams_turn_memory_errors_into_limit_errors(monkeypatch):
     monkeypatch.setattr(archive, "_unpack", boom)
     with pytest.raises(LimitError, match="not enough memory"):
         archive.decompressed_streams(gzip_bytes(BTF), LIMIT)
+
+
+def test_only_data_with_a_btf_magic_value_is_kept_for_a_search_and_the_largest_win():
+    image = b"MZ" + bytes(0x100) + BTF + bytes(0x40)
+    docs = [(f"doc{n}.gz", gzip_bytes(b"changelog %d\n" % n * 30)) for n in range(archive.MAX_RAW_PAYLOADS + 2)]
+    notes = []
+    streams = archive.decompressed_streams(tar_bytes(docs + [("boot/Image.gz", gzip_bytes(image))]), LIMIT,
+                                           notes=notes)
+    assert streams == [("boot/Image", image)] and notes == []
+    # A plain tar member is kept as well (tar, tar.gz and tar.xz).
+    plain = tar_bytes([("boot/Image", image), ("notes.txt", b"text")])
+    for wrapped in (plain, gzip_bytes(plain), xz_bytes(plain)):
+        assert archive.decompressed_streams(wrapped, LIMIT) == [("boot/Image", image)]
+    # Over the cap, the largest are kept wherever they are, and the others are named.
+    sized = [(f"s{n}.gz", gzip_bytes(image + bytes(n))) for n in range(archive.MAX_RAW_PAYLOADS + 2)]
+    notes = []
+    streams = archive.decompressed_streams(tar_bytes(sized), LIMIT, notes=notes)
+    assert sorted(name for name, _data in streams) == [f"s{n}" for n in range(2, archive.MAX_RAW_PAYLOADS + 2)]
+    assert [note.split(" was")[0] for note in notes] == ["decompressed data s0", "decompressed data s1"]
+    assert all("largest" in note for note in notes)
+    assert archive._has_btf_magic(bytes(archive._IN_CHUNK - 2) + BTF[:4])  # across a chunk boundary
+    assert not archive._has_btf_magic(bytes(archive._IN_CHUNK + 10))

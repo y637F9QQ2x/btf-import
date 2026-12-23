@@ -349,7 +349,10 @@ def test_from_bytes_searches_decompressed_images():
     assert found.main == small_blob() and found.origin == "tar member a.btf"
     with pytest.raises(ParseError, match="^no BTF or ELF data inside the gzip container$"):
         locate.from_bytes(gzip_bytes(b"plain text"))
-    with pytest.raises(ParseError, match="^no BTF or ELF data inside the gzip container$"):
+    # Only split BTF found by searching a container is said, as it is for raw data.
+    with pytest.raises(ParseError, match=r"^no BTF or ELF data inside the gzip container; only split BTF of kernel "
+                                         r"modules was found by searching: split BTF at offset 0x8 of the "
+                                         r"decompressed gzip data \(\d+ types\)$"):
         locate.from_bytes(gzip_bytes(bytes(8) + MODULE.data))
     with pytest.raises(ParseError, match="no usable BTF in the archive: vmlinux: the ELF file has no .BTF section"):
         locate.from_bytes(tar_bytes([("vmlinux", elf_file([(".text", b"\x90")])), ("Image.gz", gzip_bytes(b"x"))]))
@@ -358,3 +361,59 @@ def test_from_bytes_searches_decompressed_images():
 def test_from_bytes_refuses_zstd_with_a_way_out():
     with pytest.raises(ParseError, match="zstd -d"):
         locate.from_bytes(b"\x28\xb5\x2f\xfd" + bytes(64))
+
+
+def test_from_bytes_finds_an_image_after_many_small_compressed_files():
+    image = b"MZ" + bytes(0x1FE) + KERNEL.data + bytes(0x80)
+    docs = [(f"usr/share/doc/c{n}.gz", gzip_bytes(b"changelog line %d\n" % n * 20)) for n in range(6)]
+    found = locate.from_bytes(tar_bytes(docs + [("boot/Image.gz", gzip_bytes(image))]))
+    assert found.main == KERNEL.data and found.origin == "BTF found at offset 0x200 of tar member boot/Image by " \
+                                                         "searching it"
+
+
+def test_streams_left_out_of_the_search_are_named_in_the_error(monkeypatch):
+    from btf_import.core import archive
+    monkeypatch.setattr(archive, "MAX_RAW_PAYLOADS", 1)
+    small = gzip_bytes(bytes(8) + MODULE.data)
+    large = gzip_bytes(bytes(64) + MODULE.data)
+    with pytest.raises(ParseError) as info:
+        locate.from_bytes(tar_bytes([("a.gz", small), ("b.gz", large)]))
+    text = str(info.value)
+    assert text.startswith("no BTF or ELF data inside the tar container; ")
+    assert "decompressed data a was not searched for BTF" in text
+    assert "split BTF at offset 0x40 of tar member b" in text
+
+
+def test_from_bytes_searches_a_plain_image_inside_a_tar_archive():
+    image = b"MZ" + bytes(0x1FE) + KERNEL.data + bytes(0x80)
+    archive_data = tar_bytes([("boot/Image", image), ("README", b"text")])
+    for wrapped, kind in ((archive_data, "tar"), (gzip_bytes(archive_data), "gzip"), (xz_bytes(archive_data), "xz")):
+        found = locate.from_bytes(wrapped)
+        assert found.main == KERNEL.data
+        assert found.origin == f"BTF found at offset 0x200 of {kind} member boot/Image by searching it"
+
+
+def test_whole_btf_in_an_image_wins_over_a_module_without_its_base():
+    image = b"MZ" + bytes(0x1FE) + KERNEL.data + bytes(0x80)
+    module = elf_file([(".BTF", MODULE.data)])
+    found = locate.from_bytes(tar_bytes([("boot/Image.gz", gzip_bytes(image)), ("lib/mod.ko", module)]))
+    assert found.main == KERNEL.data and found.base is None and not locate.needs_base(found)
+    assert found.origin == "BTF found at offset 0x200 of tar member boot/Image by searching it"
+    assert [(c.label, c.split) for c in found.candidates] == [("lib/mod.ko", True)]
+    # Without whole BTF anywhere else the module is still what is found.
+    alone = locate.from_bytes(tar_bytes([("README.gz", gzip_bytes(b"text")), ("lib/mod.ko", module)]))
+    assert alone.main == MODULE.data and alone.origin == "tar member lib/mod.ko: section .BTF"
+    # A module with its distilled base is self-contained: no search.
+    base, distilled_module = distilled_corpus(KERNEL)
+    own = elf_file([(".BTF", distilled_module.data), (".BTF.base", base.data)])
+    kept = locate.from_bytes(tar_bytes([("boot/Image.gz", gzip_bytes(image)), ("lib/mod.ko", own)]))
+    assert kept.main == distilled_module.data and kept.base == base.data
+
+
+def test_raw_data_with_only_split_btf_is_not_said_to_have_no_header():
+    with pytest.raises(ParseError) as info:
+        locate.from_bytes(bytes(0x40) + MODULE.data)
+    text = str(info.value)
+    assert text.startswith("not BTF, ELF, xz, gzip or tar data; only split BTF of kernel modules was found by "
+                           "searching: split BTF at offset 0x40 of the data")
+    assert "no BTF header was found" not in text

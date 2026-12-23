@@ -37,6 +37,8 @@ OVERLAP = len(PREFIXES[0]) - 1
 MAX_PROBES = 1 << 20
 #: Magic hits probed between two cancellation polls.
 PROBE_POLL = 1024
+#: How the note of :func:`_carved` starts when the search found only split BTF.
+SPLIT_ONLY = "only split BTF of kernel modules was found by searching: "
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,8 +246,7 @@ def _carved(payloads: List[Tuple[str, bytes]], should_cancel: ShouldCancel, note
     whole = [item for item in found if not item[0].split]
     if not whole:
         if found:
-            notes.append("only split BTF of kernel modules was found by searching: "
-                         + "; ".join(item[0].label for item in found[:8]))
+            notes.append(SPLIT_ONLY + "; ".join(item[0].label for item in found[:8]))
         return None
     best = max(whole, key=lambda item: (item[0].size, -item[3]))
     candidate, where, payload, offset = best
@@ -254,26 +255,45 @@ def _carved(payloads: List[Tuple[str, bytes]], should_cancel: ShouldCancel, note
                     f"BTF found at offset {offset:#x} of {where} by searching it", None, others)
 
 
-def _search_streams(raw: bytes, kind: str, limit: int, should_cancel: ShouldCancel,
-                    notes: List[str]) -> Optional[BtfInput]:
+def _search_streams(raw: bytes, kind: str, limit: int, should_cancel: ShouldCancel, notes: List[str],
+                    lost: Optional[List[str]] = None) -> Optional[BtfInput]:
     """The BTF :func:`carve` finds in the decompressed streams of a container that held nothing usable, or ``None``.
 
     The second walk repeats the first pass's notes about the containers;
     ``notes`` (the first pass's other findings) come before them in the
-    warnings of the result.
+    warnings of the result.  When nothing whole is found, ``lost`` (when
+    given) receives what the search had to say (streams left out, search
+    limits, split BTF it found, and the repeated notes about the containers).
     """
     said: List[str] = []
+    carved = None
     try:
         streams = decompressed_streams(raw, Budget(limit, should_cancel), notes=said)
     except ParseError:  # the first pass's error stands
-        return None
-    if not streams:
-        return None
-    named = [(f"{kind} member {name}" if name else f"the decompressed {kind} data", data) for name, data in streams]
-    carved = _carved(named, should_cancel, said)
+        streams = []
+    if streams:
+        named = [(f"{kind} member {name}" if name else f"the decompressed {kind} data", data) for name, data in streams]
+        carved = _carved(named, should_cancel, said)
     if carved is None:
+        if lost is not None:
+            lost.extend(said)
         return None
     return dataclasses.replace(carved, warnings=tuple(notes) + tuple(said))
+
+
+def _fresh(lost: List[str], known: List[str]) -> List[str]:
+    """The notes of ``lost`` that are not in ``known`` (the second walk repeats the first one's), once each."""
+    fresh: List[str] = []
+    for note in lost:
+        if note not in known and note not in fresh:
+            fresh.append(note)
+    return fresh
+
+
+def _with_notes(message: str, notes: List[str]) -> str:
+    """``message`` followed by the first four ``notes`` (and how many more there are)."""
+    return (message + "".join(f"; {note}" for note in notes[:4])
+            + (f"; and {len(notes) - 4} more notes" if len(notes) > 4 else ""))
 
 
 def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = None) -> BtfInput:
@@ -299,8 +319,9 @@ def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = 
         said: List[str] = []
         carved = _carved([("the data", raw)], should_cancel, said)
         if carved is None:
-            raise ParseError("not BTF, ELF, xz, gzip or tar data, and no BTF header was found in it"
-                             + "".join(f"; {note}" for note in said[:4]))
+            split_only = any(note.startswith(SPLIT_ONLY) for note in said)
+            raise ParseError("not BTF, ELF, xz, gzip or tar data" + ("" if split_only else
+                             ", and no BTF header was found in it") + "".join(f"; {note}" for note in said[:4]))
         return dataclasses.replace(carved, warnings=tuple(said))
     budget = Budget(limit, should_cancel)
     usable: List[Tuple[Tuple[bool, bool, int], str, BtfInput, Candidate]] = []
@@ -310,10 +331,14 @@ def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = 
         payloads = unpack(raw, budget, notes=notes)
     except LimitError:
         raise
-    except ParseError:
-        searched = _search_streams(raw, kind, limit, should_cancel, [])
+    except ParseError as exc:
+        lost: List[str] = []
+        searched = _search_streams(raw, kind, limit, should_cancel, [], lost)
         if searched is None:
-            raise
+            fresh = _fresh(lost, notes)
+            if not fresh:
+                raise
+            raise ParseError(_with_notes(exc.message, fresh), exc.offset) from None
         return searched
     for name, payload in payloads:
         label = name or "(unnamed)"
@@ -332,19 +357,27 @@ def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = 
             continue
         candidate = Candidate(None, len(found.main), split, 0, label)
         usable.append(((not name.lower().endswith(".btf"), split, -len(found.main)), label, found, candidate))
+    problem_notes = [f"{kind} member {problem} (not used)" for problem in problems]
     if not usable:
-        problem_notes = [f"{kind} member {problem} (not used)" for problem in problems]
-        searched = _search_streams(raw, kind, limit, should_cancel, problem_notes)
+        lost = []
+        searched = _search_streams(raw, kind, limit, should_cancel, problem_notes, lost)
         if searched is not None:
             return searched
         more = f"; and {len(problems) - 4} more" if len(problems) > 4 else ""
-        raise ParseError("no usable BTF in the archive" + (": " + "; ".join(problems[:4]) + more if problems else "")
-                         + "".join(f"; {note}" for note in notes[:4])
-                         + (f"; and {len(notes) - 4} more notes" if len(notes) > 4 else ""))
+        raise ParseError(_with_notes("no usable BTF in the archive" + (": " + "; ".join(problems[:4]) + more
+                                                                       if problems else ""),
+                                     notes + _fresh(lost, notes)))
     usable.sort(key=lambda item: item[0])
     _key, _label, best, _candidate = usable[0]
     others = tuple(item[3] for item in usable[1:])
-    warnings = tuple(notes) + tuple(f"{kind} member {problem} (not used)" for problem in problems)
+    if all(item[3].split for item in usable):
+        # Only split BTF without its base: whole BTF in a decompressed image (an Image.gz beside a .ko) is
+        # self-contained, so it wins, and the module stays listed.
+        searched = _search_streams(raw, kind, limit, should_cancel, problem_notes)
+        if searched is not None:
+            modules = tuple(item[3] for item in usable)
+            return dataclasses.replace(searched, candidates=searched.candidates + modules)
+    warnings = tuple(notes) + tuple(problem_notes)
     return BtfInput(best.main, best.base, best.origin, None, others, warnings)
 
 
