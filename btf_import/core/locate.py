@@ -373,10 +373,14 @@ def from_bytes(data: Data, limit: int = MAX_BLOB, should_cancel: ShouldCancel = 
     if all(item[3].split for item in usable):
         # Only split BTF without its base: whole BTF in a decompressed image (an Image.gz beside a .ko) is
         # self-contained, so it wins, and the module stays listed.
-        searched = _search_streams(raw, kind, limit, should_cancel, problem_notes)
+        lost = []
+        searched = _search_streams(raw, kind, limit, should_cancel, problem_notes, lost)
         if searched is not None:
             modules = tuple(item[3] for item in usable)
             return dataclasses.replace(searched, candidates=searched.candidates + modules)
+        # The split module stands; what the search left out (streams over the cap, search limits) is still said.
+        # Its split-only line repeats what the result already shows, so it is not added.
+        problem_notes += [note for note in _fresh(lost, notes + problem_notes) if not note.startswith(SPLIT_ONLY)]
     warnings = tuple(notes) + tuple(problem_notes)
     return BtfInput(best.main, best.base, best.origin, None, others, warnings)
 

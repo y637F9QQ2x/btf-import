@@ -410,6 +410,24 @@ def test_whole_btf_in_an_image_wins_over_a_module_without_its_base():
     assert kept.main == distilled_module.data and kept.base == base.data
 
 
+def test_a_module_without_its_base_says_which_streams_were_not_searched(monkeypatch):
+    from btf_import.core import archive
+    monkeypatch.setattr(archive, "MAX_RAW_PAYLOADS", 1)
+    image = b"MZ" + bytes(0x1FE) + KERNEL.data + bytes(0x80)
+    module = elf_file([(".BTF", MODULE.data)])
+    decoy = gzip_bytes(b"ZZ" + bytes(0x10) + MODULE.data + bytes(0x4000))
+    found = locate.from_bytes(tar_bytes([("lib/mod.ko", module), ("x.gz", decoy),
+                                         ("boot/Image.gz", gzip_bytes(image))]))
+    # The kernel BTF was left out of the search, so the module stands, and the result says what was left out.
+    assert found.main == MODULE.data and found.origin == "tar member lib/mod.ko: section .BTF"
+    assert any("decompressed data boot/Image was not searched for BTF" in w for w in found.warnings), found.warnings
+    assert not any(w.startswith(locate.SPLIT_ONLY) for w in found.warnings)
+    # Nothing left out, nothing added.
+    monkeypatch.setattr(archive, "MAX_RAW_PAYLOADS", 4)
+    alone = locate.from_bytes(tar_bytes([("README.gz", gzip_bytes(b"text")), ("lib/mod.ko", module)]))
+    assert alone.warnings == ()
+
+
 def test_raw_data_with_only_split_btf_is_not_said_to_have_no_header():
     with pytest.raises(ParseError) as info:
         locate.from_bytes(bytes(0x40) + MODULE.data)
