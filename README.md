@@ -122,7 +122,7 @@ Both byte orders are read.
 Types that already exist in the view, and the function types and data
 variables that you, another plugin or debug information (DWARF, PDB) set,
 stay as they are unless `btf_import.replaceExisting` is on. The next import
-replaces what an earlier import defined, as long as it is unchanged since. A
+replaces what an earlier import defined, unless it has changed since. A
 definition with no members (a distilled base's size-only struct) never
 replaces one that has members.
 
@@ -167,7 +167,7 @@ its `/sys/kernel/btf/vmlinux` or a BTFHub archive; a module without
 kernel build.
 
 The report lists the header, every kind with its count, and what was
-defined, kept, renamed and skipped. It also names the functions with
+defined, kept, renamed and skipped. It also lists the names with
 conflicting prototypes, the functions missing from the view (and, separately,
 those of them the view has only as compiler clones such as `.isra.0` or
 `.cold`, which are not typed), the variables that could not be mapped, the
@@ -185,7 +185,7 @@ were typed.
 | `btf_import.replaceExisting` | Replace existing definitions | false | Also replace the types already in the view (debug information's included) and the function types and data variables that you, another plugin or debug information set. |
 | `btf_import.showReport` | Show report | true | Show a Markdown report after an import (Show BTF Report always shows one). |
 
-### Scripting
+## Scripting
 
 An import stores what it defined in the view metadata under
 `btf_import.state` (`format` is `btf-import-state` and `version` is `1`;
@@ -242,14 +242,14 @@ print(parsed.count, len(result.types), len(result.prototypes), len(result.variab
 - eBPF objects that were not yet loaded record no DATASEC offsets; their
   variables are found by symbol name only.
 - Whether an earlier import's item was changed since is judged by a
-  fingerprint of how it reads back from the view. For a type, the
-  fingerprint covers its class, width and members, each member's type by
-  name or as a short summary, and a nested structure or enumeration by its
-  class, width and number of members; for a prototype, it covers the return
-  and parameter types. A change that leaves all of these the same is not
-  noticed. Past 4096 nested members in one item, the further nested
-  structures and enumerations count by class and width only, so checking a
-  type stays cheap however large the types it holds are.
+  fingerprint of how it reads back from the view. For a type or a
+  variable's type, the fingerprint covers its class, width and members, each
+  member's type by name or as a short summary, and a nested structure or
+  enumeration by its class, width and number of members; for a prototype, it
+  covers the return and parameter types. A change that leaves all of these
+  the same is not noticed. Past 4096 nested members in one item, the
+  further nested structures and enumerations count by class and width only,
+  so checking a type stays cheap however large the types it holds are.
 - A distilled base does not record the alignment of the kernel structs it
   keeps. It is taken as at most their size's natural alignment and a
   pointer's, lowered by where the module places them (their offset and the
