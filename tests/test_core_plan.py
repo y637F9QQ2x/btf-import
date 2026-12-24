@@ -488,7 +488,7 @@ def test_an_enum_and_an_enum64_with_the_same_values_are_one_type():
     assert names == ["mode", "mode__btf3"]
 
 
-# --------------------------------------------------------------------------- 1.0.0 audit follow-ups
+# Tests of distilled-base alignment, plain char signedness and typedef loops.
 
 
 def _shell_base():

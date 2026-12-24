@@ -415,7 +415,7 @@ def test_a_huge_section_header_entry_size_is_refused():
         elf.find_sections(lambda o, n: bytes(data[o:o + n]), len(data))
 
 
-# --------------------------------------------------------------------------- shapes from the 1.0.0 audit
+# --------------------------------------------------------------------------- same-named fan-out and relocation lookups
 
 
 def test_same_named_structs_over_a_four_level_anonymous_fan_out(monkeypatch):

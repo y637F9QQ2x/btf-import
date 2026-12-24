@@ -6,7 +6,7 @@
   Split blobs without their own ``.BTF.base`` use the largest whole blob of the directory as their base.
 * ``BTF_IMPORT_BPFTOOL_RAW=<dir>``: every ``X.btf`` next to ``X.btf.txt`` (``bpftool btf dump file X.btf format
   raw``) is compared type by type with bpftool's dump.
-* ``BTF_IMPORT_PERF=1``: the largest ``BTF_IMPORT_SAMPLES`` blob is parsed and planned under a generous bound.
+* ``BTF_IMPORT_PERF=1``: the largest ``BTF_IMPORT_SAMPLES`` blob is parsed and planned in under 120 CPU seconds.
 """
 
 from __future__ import annotations

@@ -542,7 +542,7 @@ def test_full_width_bitfields_read_back_as_plain_members():
     assert [(m.name, m.bit_width) for m in built.members] == [("x", 0), ("y", 3)]
 
 
-# --------------------------------------------------------------------------- review follow-ups
+# --------------------------------------------------------------------------- sizes, ownership and imported stubs
 
 
 def test_structs_carry_the_btf_size_and_alignment():
@@ -758,7 +758,7 @@ def test_reading_a_file_can_be_cancelled(tmp_path):
         adapter.read_file_btf(str(elf_path), cancelled=lambda: True)
 
 
-# --------------------------------------------------------------------------- 1.0.0 audit follow-ups
+# --------------------------------------------------------------------------- fingerprint cost, cancellation and clones
 
 
 def _counting_members(monkeypatch):

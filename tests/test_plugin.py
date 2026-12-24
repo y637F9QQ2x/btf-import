@@ -288,7 +288,7 @@ def test_input_derived_text_is_made_plain(tmp_path):
     assert all("\n" not in t for _level, t, _g in bn.LOG if "applied from" in t)
 
 
-# --------------------------------------------------------------------------- review follow-ups
+# Tests of the task guard, base files and cancellation.
 
 
 def test_a_busy_view_creates_no_task_and_a_task_given_is_finished():
